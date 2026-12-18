@@ -14,6 +14,7 @@
 pub mod classify;
 pub mod goios;
 pub mod sim;
+pub mod support;
 pub mod xcode;
 
 use std::path::Path;
@@ -147,26 +148,39 @@ pub trait WdaProvisioner: Send + Sync {
             }
             // Known failures (device locked, untrusted certificate...) fail
             // fast: xcodebuild may wait forever for a locked device.
-            if let Some(mut e) = classify::classify_except(&child.output(), &skip) {
-                if e.code != code::DEVICE_LOCKED {
-                    return Err(e);
-                }
-                match self.lock_state(target).await {
-                    Some(false) => {
-                        tracing::info!(
-                            udid = %target.udid,
-                            "XCTest reported the phone locked, but devicectl says it is unlocked; waiting \
-                             (iOS may be asking to Enable UI Automation)"
-                        );
-                        skip.push(code::DEVICE_LOCKED);
+            let output = child.output();
+            if let Some(mut e) = classify::classify_except(&output, &skip) {
+                if e.code == code::XCODE_TOO_OLD {
+                    // The DeviceSupport line alone is not fatal yet (WDA may
+                    // still come up); once XCTest fails too, it names the
+                    // cause. `prepare` already rejected a known mismatch.
+                    let mut also = skip.clone();
+                    also.push(code::XCODE_TOO_OLD);
+                    if child.exit_status().is_some()
+                        || classify::classify_except(&output, &also).is_some()
+                    {
+                        return Err(e);
                     }
-                    Some(true) => return Err(e),
-                    None => {
-                        e.message.push_str(
+                } else if e.code != code::DEVICE_LOCKED {
+                    return Err(e);
+                } else {
+                    match self.lock_state(target).await {
+                        Some(false) => {
+                            tracing::info!(
+                                udid = %target.udid,
+                                "XCTest reported the phone locked, but devicectl says it is unlocked; waiting \
+                                 (iOS may be asking to Enable UI Automation)"
+                            );
+                            skip.push(code::DEVICE_LOCKED);
+                        }
+                        Some(true) => return Err(e),
+                        None => {
+                            e.message.push_str(
                             "\n(the lock state could not be confirmed with devicectl; if the phone is unlocked, \
                              check Settings > Developer > Enable UI Automation)",
                         );
-                        return Err(e);
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -210,6 +224,23 @@ pub trait WdaProvisioner: Send + Sync {
 /// `xcrun devicectl device info lockState`: `Some(true)` if a passcode is
 /// required (locked), `Some(false)` if unlocked, `None` if unknown.
 pub async fn devicectl_lock_state(runner: &dyn CommandRunner, udid: &str) -> Option<bool> {
+    let text = devicectl_json(
+        runner,
+        "lockstate",
+        &["device", "info", "lockState", "--device", udid],
+    )
+    .await?;
+    parse_lock_state(&text)
+}
+
+/// Runs `xcrun devicectl <args> --quiet --json-output <tmp>` and returns the
+/// JSON it wrote. `None` when unknown: not macOS, devicectl missing (Xcode
+/// older than 15) or failing, or no output file. `tag` names the temp file.
+pub(crate) async fn devicectl_json(
+    runner: &dyn CommandRunner,
+    tag: &str,
+    args: &[&str],
+) -> Option<String> {
     // Tests run it against a fake runner on every OS.
     if !cfg!(target_os = "macos") && !cfg!(test) {
         return None;
@@ -218,30 +249,18 @@ pub async fn devicectl_lock_state(runner: &dyn CommandRunner, udid: &str) -> Opt
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    let json =
-        std::env::temp_dir().join(format!("aat-lockstate-{}-{nonce}.json", std::process::id()));
-    let cmd = Cmd::new(
-        "xcrun",
-        [
-            "devicectl".to_string(),
-            "device".into(),
-            "info".into(),
-            "lockState".into(),
-            "--device".into(),
-            udid.to_string(),
-            "--quiet".into(),
-            "--json-output".into(),
-            path_str(&json),
-        ],
-    )
-    .timeout(Duration::from_secs(30));
+    let json = std::env::temp_dir().join(format!("aat-{tag}-{}-{nonce}.json", std::process::id()));
+    let mut argv = vec!["devicectl".to_string()];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    argv.extend(["--quiet".into(), "--json-output".into(), path_str(&json)]);
+    let cmd = Cmd::new("xcrun", argv).timeout(Duration::from_secs(30));
     let ran = runner.run(&cmd).await;
     let text = std::fs::read_to_string(&json).ok();
     let _ = std::fs::remove_file(&json);
     if !ran.is_ok_and(|o| o.success()) {
         return None;
     }
-    parse_lock_state(&text?)
+    text
 }
 
 /// `result.passcodeRequired` from devicectl's JSON output.
@@ -511,6 +530,91 @@ pub(crate) mod tests {
             .err()
             .unwrap();
         assert_eq!(e.code, code::UI_AUTOMATION_DISABLED);
+    }
+
+    #[tokio::test]
+    async fn device_support_errors_report_xcode_too_old_not_ui_automation() {
+        let client = HelperClient::for_port(free_port());
+        // The captured run: DeviceSupport error, then the automation timeout.
+        let runner = FakeRunner::default().with_spawn(|_| {
+            (
+                include_str!("fixtures/xcodebuild_device_support_timeout.txt").into(),
+                Some(65),
+            )
+        });
+        let e = LockEcho(runner, Some(false))
+            .ensure_running(&target(), &client, Duration::from_secs(30), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, code::XCODE_TOO_OLD, "{}", e.message);
+        assert!(e.hint.unwrap().contains("Install an Xcode"));
+
+        // The DeviceSupport line alone, XCTest still running: keep waiting
+        // (WDA may come up), and name it if /status never answers.
+        let runner = FakeRunner::default().with_spawn(|_| {
+            (
+                "[MT] DVTDevice: Error locating DeviceSupport directory using Optional(\"arm64e\"): nilError"
+                    .into(),
+                None,
+            )
+        });
+        let e = Echo(runner)
+            .ensure_running(&target(), &client, Duration::from_millis(80), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, code::XCODE_TOO_OLD);
+        let server = ready_server().await;
+        let runner = FakeRunner::default()
+            .with_spawn(|_| ("Error locating DeviceSupport directory".into(), None));
+        Echo(runner)
+            .ensure_running(
+                &target(),
+                &HelperClient::for_port(server.address().port()),
+                SHORT,
+                POLL,
+            )
+            .await
+            .unwrap();
+
+        // XCTest exits with only the DeviceSupport line: that is the cause.
+        let runner = FakeRunner::default()
+            .with_spawn(|_| ("Error locating DeviceSupport directory".into(), Some(65)));
+        let e = Echo(runner)
+            .ensure_running(&target(), &client, Duration::from_secs(30), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, code::XCODE_TOO_OLD);
+
+        // Next to "Unlock ... to Continue", the lock is confirmed with
+        // devicectl as usual instead of being reported as xcode_too_old.
+        let both = || {
+            FakeRunner::default().with_spawn(|_| {
+                (
+                    format!(
+                        "Error locating DeviceSupport directory\n{}",
+                        include_str!("fixtures/xcodebuild_unlock_to_continue.txt")
+                    ),
+                    None,
+                )
+            })
+        };
+        let e = LockEcho(both(), Some(true))
+            .ensure_running(&target(), &client, Duration::from_secs(30), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, code::DEVICE_LOCKED);
+        // Unlocked: keep waiting; /status never answers, so the
+        // DeviceSupport line names the cause.
+        let e = LockEcho(both(), Some(false))
+            .ensure_running(&target(), &client, Duration::from_millis(80), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, code::XCODE_TOO_OLD, "{}", e.message);
     }
 
     #[tokio::test]

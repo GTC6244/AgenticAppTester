@@ -143,6 +143,13 @@ mod tests {
             .find(|l| l.contains("build-for-testing"))
             .unwrap();
         assert!(build.contains("CODE_SIGNING_ALLOWED=NO"), "{build}");
+        // Simulators skip the Xcode/iOS version pre-check entirely.
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.contains("devicectl") && !l.contains("-showsdks")),
+            "{lines:?}"
+        );
         assert!(!build.contains("DEVELOPMENT_TEAM"));
         assert!(cmd.args[2].contains("iphonesimulator"));
         assert_eq!(cmd.env, [("TEST_RUNNER_USE_PORT".into(), "8123".into())]);

@@ -1,0 +1,66 @@
+{
+  "info" : {
+    "arguments" : [ "devicectl", "list", "devices", "--quiet", "--json-output", "/tmp/aat-devices.json" ],
+    "commandType" : "devicectl.list.devices",
+    "outcome" : "success",
+    "version" : "506.6"
+  },
+  "result" : {
+    "devices" : [
+      {
+        "capabilities" : [ ],
+        "connectionProperties" : {
+          "authenticationType" : "manualPairing",
+          "pairingState" : "paired",
+          "transportType" : "wired",
+          "tunnelState" : "disconnected"
+        },
+        "deviceProperties" : {
+          "bootState" : "booted",
+          "ddiServicesAvailable" : false,
+          "developerModeStatus" : "enabled",
+          "name" : "Test’s iPhone",
+          "osBuildUpdate" : "24B156",
+          "osVersionNumber" : "27.2.1"
+        },
+        "hardwareProperties" : {
+          "cpuType" : { "name" : "arm64e", "subType" : 2, "type" : 16777228 },
+          "deviceType" : "iPhone",
+          "marketingName" : "iPhone SE",
+          "platform" : "iOS",
+          "productType" : "iPhone12,8",
+          "reality" : "physical",
+          "udid" : "00008030-0000AAAABBBBCCCC"
+        },
+        "identifier" : "11111111-2222-3333-4444-555555555555"
+      },
+      {
+        "capabilities" : [ ],
+        "connectionProperties" : {
+          "authenticationType" : "manualPairing",
+          "pairingState" : "paired",
+          "tunnelState" : "unavailable"
+        },
+        "deviceProperties" : {
+          "ddiServicesAvailable" : false,
+          "name" : "iPad",
+          "osBuildUpdate" : "22H374",
+          "osVersionNumber" : "18.7.10"
+        },
+        "hardwareProperties" : {
+          "cpuType" : { "name" : "arm64", "subType" : 0, "type" : 16777228 },
+          "deviceType" : "iPad",
+          "platform" : "iOS",
+          "productType" : "iPad7,11",
+          "udid" : "0000aaaa1111bbbb2222cccc3333dddd4444eeee"
+        },
+        "identifier" : "66666666-7777-8888-9999-000000000000"
+      },
+      {
+        "deviceProperties" : { "name" : "Unknown" },
+        "hardwareProperties" : { "udid" : "NO-OS-VERSION" },
+        "identifier" : "AAAAAAAA-0000-0000-0000-000000000000"
+      }
+    ]
+  }
+}
