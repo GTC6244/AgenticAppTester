@@ -7,6 +7,7 @@ pub mod driver;
 pub mod engine;
 pub mod error;
 pub mod helper;
+pub mod lease;
 pub mod mcp;
 pub mod runner;
 pub mod transport;

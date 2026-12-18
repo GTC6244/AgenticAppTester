@@ -32,5 +32,12 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let cfg = Config::load(cli.config.as_deref())?;
     let engine = Arc::new(Engine::new(cfg, Arc::new(SystemRunner::default())));
+    let reaped = engine.reap_stale().await;
+    if !reaped.is_empty() {
+        tracing::info!(
+            ?reaped,
+            "cleaned up stale leases from dead server processes"
+        );
+    }
     agentic_app_tester::mcp::serve(engine).await
 }

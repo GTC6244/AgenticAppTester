@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ErrorData, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
+use rmcp::{
+    ErrorData, Peer, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler,
+    tool_router,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -47,10 +50,14 @@ pub struct DeviceArg {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct StartSessionArgs {
-    /// adb serial or iOS UDID. Optional when exactly one device is connected.
+    /// adb serial or iOS UDID. When omitted, the first connected device that
+    /// matches platform/model and is not leased by another agent is used.
     pub device: Option<String>,
     /// android or ios. Detected from `adb devices` when omitted.
     pub platform: Option<Platform>,
+    /// Device selection filter when `device` is omitted: case-insensitive
+    /// substring of the adb model (e.g. "Pixel"). Android only.
+    pub model: Option<String>,
     /// App to launch: Android package (or package/activity), iOS bundle id.
     pub app_id: Option<String>,
     /// Host port to forward to the helper (default: allocated per device).
@@ -64,6 +71,15 @@ pub struct EndSessionArgs {
     pub device: Option<String>,
     /// Also stop the on-device helper (default false: it is reused by the next session).
     pub stop_helper: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ReleaseDeviceArgs {
+    /// adb serial or iOS UDID.
+    pub udid: String,
+    /// Required to free a device leased by another live server process: that
+    /// process is terminated (SIGTERM, then SIGKILL). Default false.
+    pub force: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -184,22 +200,36 @@ impl AppTesterServer {
 
 #[tool_router]
 impl AppTesterServer {
-    #[tool(description = "List connected Android (adb) and iOS devices plus active sessions.")]
+    #[tool(
+        description = "List connected Android (adb) and iOS devices with their lease state (available, \
+                       leased_by_me, leased_by_other with pid/session/age), plus this server's sessions. \
+                       Also cleans up leases left by crashed servers."
+    )]
     async fn list_devices(&self) -> ToolResult {
         Ok(to_result(self.engine.list_devices().await))
     }
 
     #[tool(
-        description = "Start an automation session on a device: allocates a per-device host port, sets up the \
+        description = "Start an automation session on a device: leases the device (fails with device_busy if \
+                       another agent's server holds it), allocates a per-device host port, sets up the \
                        port forward, makes sure the on-device helper (UiAutomator2 server / WebDriverAgent) answers \
                        /status (launching it if needed), creates a helper session and optionally launches app_id."
     )]
-    async fn start_session(&self, Parameters(a): Parameters<StartSessionArgs>) -> ToolResult {
+    async fn start_session(
+        &self,
+        peer: Peer<RoleServer>,
+        Parameters(a): Parameters<StartSessionArgs>,
+    ) -> ToolResult {
+        self.engine.set_client(
+            peer.peer_info()
+                .map(|i| format!("{} {}", i.client_info.name, i.client_info.version)),
+        );
         Ok(to_result(
             self.engine
                 .start_session(
                     a.device,
                     a.platform,
+                    a.model,
                     a.app_id,
                     a.port,
                     a.launch_helper.unwrap_or(true),
@@ -216,6 +246,19 @@ impl AppTesterServer {
         Ok(to_result(
             self.engine
                 .end_session(a.device.as_deref(), a.stop_helper.unwrap_or(false))
+                .await,
+        ))
+    }
+
+    #[tool(
+        description = "Free a device lease. Your own lease ends your session on it. A lease held by a crashed \
+                       server is cleaned up. A lease held by another live (e.g. stuck) server needs force=true, \
+                       which terminates that server process."
+    )]
+    async fn release_device(&self, Parameters(a): Parameters<ReleaseDeviceArgs>) -> ToolResult {
+        Ok(to_result(
+            self.engine
+                .release_device(&a.udid, a.force.unwrap_or(false))
                 .await,
         ))
     }
@@ -399,7 +442,8 @@ iOS WebDriverAgent). Flow: list_devices -> start_session -> get_ui_tree / find_e
 Element IDs are ephemeral: after any UI change, re-query instead of reusing old IDs. Tool errors carry \
 error.kind: 'transport' (port forward / helper / adb / keyboard plumbing broke: end_session + start_session) or \
 'app' (element missing or stale, app crashed, wrong PIN, bad arguments: re-read the UI). If the device is locked, \
-call unlock_device. screenshot is a fallback only.";
+call unlock_device. screenshot is a fallback only. Devices are leased per server process: \
+start_session fails with code device_busy while another agent uses the device; pick another one or wait.";
 
 #[tool_handler]
 impl ServerHandler for AppTesterServer {
@@ -484,6 +528,7 @@ mod tests {
             "list_devices",
             "start_session",
             "end_session",
+            "release_device",
             "get_ui_tree",
             "find_elements",
             "get_element",

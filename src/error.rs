@@ -40,6 +40,10 @@ pub mod code {
     pub const UNSUPPORTED: &str = "unsupported";
     pub const UNLOCK_FAILED: &str = "unlock_failed";
     pub const APP_ERROR: &str = "app_error";
+    /// Another server process holds the device lease.
+    pub const DEVICE_BUSY: &str = "device_busy";
+    /// The lease state directory could not be used.
+    pub const LEASE_ERROR: &str = "lease_error";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]

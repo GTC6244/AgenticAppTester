@@ -39,6 +39,12 @@ impl HelperProcesses {
             p.kill();
         }
     }
+    pub fn forwarder_pid(&self) -> Option<u32> {
+        self.forwarder.as_ref().and_then(|p| p.pid())
+    }
+    pub fn helper_pid(&self) -> Option<u32> {
+        self.helper.as_ref().and_then(|p| p.pid())
+    }
 }
 
 /// Polls `GET /status` until it answers or `timeout` passes.
