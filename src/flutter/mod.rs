@@ -140,6 +140,9 @@ pub struct FlutterContext {
     inner: tokio::sync::Mutex<Inner>,
     cache: Mutex<Cache>,
     generation: AtomicU64,
+    /// Serializes detection, re-detection and teardown, so concurrent tool
+    /// calls never overwrite (and leak) each other's forward and port lease.
+    detect: tokio::sync::Mutex<()>,
 }
 
 pub fn is_flutter_id(id: &str) -> bool {
@@ -168,7 +171,13 @@ impl FlutterContext {
             }),
             cache: Mutex::new(Cache::default()),
             generation: AtomicU64::new(0),
+            detect: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Held for the whole of a detection or a forward teardown.
+    pub async fn detect_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.detect.lock().await
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -247,7 +256,8 @@ impl FlutterContext {
 
     /// Connects to the VM service at `ws_url` and probes the isolate. On
     /// failure the state records the reason (silent fallback) and the
-    /// forward is handed back for teardown.
+    /// forward is handed back for teardown. On success any forward it
+    /// replaces is handed back for teardown.
     pub async fn attach(
         &self,
         app: Option<String>,
@@ -255,7 +265,7 @@ impl FlutterContext {
         endpoint: String,
         forward: Forward,
         scale: f64,
-    ) -> std::result::Result<(), Forward> {
+    ) -> std::result::Result<Forward, Forward> {
         let timeout = Duration::from_millis(self.cfg.rpc_timeout_ms);
         let r = async {
             let vm = VmService::connect(ws_url, timeout).await?;
@@ -297,8 +307,7 @@ impl FlutterContext {
                     endpoint,
                     inspector_field: Mutex::new(None),
                 });
-                inner.forward = forward;
-                Ok(())
+                Ok(std::mem::replace(&mut inner.forward, forward))
             }
             Err(e) => {
                 inner.mode = Mode::Unknown;

@@ -658,6 +658,7 @@ impl Engine {
         if !self.cfg.flutter.enabled {
             return;
         }
+        let _detecting = s.flutter.detect_guard().await;
         let old = s.flutter.take_forward().await;
         self.teardown_flutter_forward(s, old).await;
         let fg = self.foreground_app(s).await;
@@ -760,13 +761,16 @@ impl Engine {
             }
         };
         let endpoint = format!("127.0.0.1:{host_port} (device port {})", uri.port);
-        if let Err(f) = s
+        // On success this is the forward it replaced (none: detection holds
+        // the lock and took it first); on failure, the new one.
+        let stale = match s
             .flutter
             .attach(Some(app), &uri.ws_url(host_port), endpoint, forward, scale)
             .await
         {
-            self.teardown_flutter_forward(s, f).await;
-        }
+            Ok(old) | Err(old) => old,
+        };
+        self.teardown_flutter_forward(s, stale).await;
         Ok(())
     }
 
@@ -986,8 +990,13 @@ impl Engine {
     /// Deletes the helper session, tears down the forward and releases the
     /// host port. Returns the result of the helper session delete.
     async fn close(&self, s: &Session, stop_helper: bool) -> Result<()> {
-        let f = s.flutter.take_forward().await;
-        self.teardown_flutter_forward(s, f).await;
+        {
+            // Waits for a detection in flight, so it cannot re-attach a
+            // forward after this teardown.
+            let _detecting = s.flutter.detect_guard().await;
+            let f = s.flutter.take_forward().await;
+            self.teardown_flutter_forward(s, f).await;
+        }
         let ended = s.driver.end_session().await;
         let mut procs = self.take_procs(&s.device);
         match s.platform {
@@ -1246,6 +1255,7 @@ impl Engine {
     pub async fn terminate_app(&self, device: Option<&str>, app: &str) -> Result<Value> {
         let s = self.session(device)?;
         s.driver.terminate_app(app).await?;
+        let _detecting = s.flutter.detect_guard().await;
         if s.flutter.app().await.as_deref() == Some(app) {
             let f = s
                 .flutter
@@ -1878,6 +1888,70 @@ mod tests {
             e.leases.port_holder(vm_port).is_none(),
             "VM port lease released"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_detections_do_not_leak_forwards() {
+        use crate::flutter::vm::mock::MockVm;
+        let vm = MockVm::start(crate::flutter::tests::debug_app(&[])).await;
+        let vm_port = vm.port;
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let runner = flutter_runner(DEBUG_LOGCAT);
+        let e = flutter_engine(&runner, vm_port);
+        e.start_session(
+            None,
+            None,
+            None,
+            Some("dev.aat.sample".into()),
+            Some(server.address().port()),
+            true,
+        )
+        .await
+        .unwrap();
+        let (a, b, c) = tokio::join!(
+            e.launch_app(None, "dev.aat.sample"),
+            e.launch_app(None, "dev.aat.sample"),
+            e.launch_app(None, "dev.aat.sample"),
+        );
+        for r in [a, b, c] {
+            assert_eq!(r.unwrap()["flutter"]["available"], true);
+        }
+        assert!(e.session(None).unwrap().flutter.connected().await);
+        assert!(
+            e.leases.port_holder(vm_port).is_some(),
+            "the live forward keeps its port lease"
+        );
+        // The last forward set up is the live one (not removed afterwards).
+        let lines = runner.lines();
+        let last_fwd = lines
+            .iter()
+            .rposition(|l| l.ends_with("tcp:38415"))
+            .unwrap();
+        assert!(
+            !lines[last_fwd..]
+                .iter()
+                .any(|l| l.contains("forward --remove")),
+            "{lines:?}"
+        );
+        e.end_session(None, false).await.unwrap();
+        // Every forward that was set up was torn down again, and the VM
+        // service port lease is free.
+        let count = |suffix: &str| {
+            runner
+                .lines()
+                .iter()
+                .filter(|l| l.ends_with(suffix))
+                .count()
+        };
+        assert_eq!(
+            count(&format!("forward tcp:{vm_port} tcp:38415")),
+            count(&format!("forward --remove tcp:{vm_port}")),
+            "{:?}",
+            runner.lines()
+        );
+        assert_eq!(count(&format!("forward tcp:{vm_port} tcp:38415")), 4);
+        assert!(e.leases.port_holder(vm_port).is_none());
     }
 
     #[tokio::test]
