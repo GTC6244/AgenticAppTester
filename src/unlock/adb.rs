@@ -44,6 +44,10 @@ pub fn parse_keyguard(dumpsys: &str) -> Option<bool> {
 /// sees only one digit). Other PINs fall back to `input text <pin>`, whose
 /// device-side argv does contain the PIN. Commands are chained with `&&` so
 /// the first failure becomes the script's (and adb's) exit status.
+///
+/// The PIN is single-quoted for the shell, so the script is safe whatever
+/// printable characters [`Pin`] holds; it does not rely on the caller having
+/// rejected shell metacharacters.
 pub fn pin_entry_script(pin: &Pin) -> String {
     let body = if pin.is_numeric() {
         pin.expose()
@@ -52,9 +56,15 @@ pub fn pin_entry_script(pin: &Pin) -> String {
             .collect::<Vec<_>>()
             .join(" && ")
     } else {
-        format!("input text {}", pin.expose())
+        format!("input text {}", sh_quote(pin.expose()))
     };
     format!("{body}\nexit\n")
+}
+
+/// Quotes `s` as one POSIX shell word: wrapped in `'...'`, with each embedded
+/// `'` written as `'\''`.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 impl AdbPinUnlocker {
@@ -231,7 +241,16 @@ mod tests {
             .unlock(&Pin::new("ab12C").unwrap())
             .await
             .unwrap();
-        assert_eq!(pin_stdin(&r, "ab12C"), "input text ab12C\nexit\n");
+        assert_eq!(pin_stdin(&r, "ab12C"), "input text 'ab12C'\nexit\n");
+    }
+
+    #[test]
+    fn pin_entry_script_quotes_shell_metacharacters() {
+        let pin = Pin::new("1;reboot$(id)`x`|&'q").unwrap();
+        assert_eq!(
+            pin_entry_script(&pin),
+            "input text '1;reboot$(id)`x`|&'\\''q'\nexit\n"
+        );
     }
 
     #[tokio::test]
