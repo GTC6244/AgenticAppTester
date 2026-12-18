@@ -19,9 +19,11 @@ const RULES: &[Rule] = &[
     Rule {
         code: code::UI_AUTOMATION_DISABLED,
         what: "iOS has not allowed UI automation on this device, so XCTest cannot start WebDriverAgent",
-        hint: "One-time setup on the iPhone: Settings > Developer > turn on \"Enable UI Automation\" (iOS asks for \
-               Touch ID / Face ID or the passcode once). If iOS shows \"Enable UI Automation\" when a session starts, \
-               confirm it there. It stays on afterwards. This is not a locked phone: no passcode is typed for it.",
+        hint: "On the iPhone: Settings > Developer > check that \"Enable UI Automation\" is on (iOS asks for \
+               Touch ID / Face ID or the passcode). The Developer menu only shows with Developer Mode on (Settings > \
+               Privacy & Security > Developer Mode). If iOS shows \"Enable UI Automation\" when a session starts, \
+               confirm it there; iOS can ask again later (for example after an update or restart), so check the \
+               switch even if it was set before. This is not a locked phone: no passcode is typed for it.",
         matches: |l| {
             l.contains("enabling automation mode")
                 || l.contains("enable ui automation")
