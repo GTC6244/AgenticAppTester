@@ -881,9 +881,13 @@ impl Engine {
                     ),
                 ));
             };
-            return discovery::find_last(&log, pid)
-                .or_else(|| discovery::find_last(&log, None))
-                .ok_or_else(|| {
+            // The capture holds only lines from the launch window, but other
+            // apps may print a URI too: with a known pid, only its line counts.
+            let hit = match pid {
+                Some(p) => discovery::find_last(&log, Some(p)),
+                None => discovery::find_last(&log, None),
+            };
+            return hit.ok_or_else(|| {
                     (
                         Mode::Unknown,
                         format!(
@@ -905,6 +909,30 @@ impl Engine {
                 ));
             }
         }
+        // The log spans every app on the simulator: without the app's pid
+        // another Flutter app's URI could be taken, so look the pid up.
+        let pid = match pid {
+            Some(p) => p,
+            None => {
+                let list = Cmd::new("xcrun", ["simctl", "spawn", udid, "launchctl", "list"]);
+                let found = crate::runner::run_ok(self.runner.as_ref(), &list)
+                    .await
+                    .ok()
+                    .and_then(|o| discovery::parse_launchctl_pid(&o.stdout, app));
+                match found {
+                    Some(p) => p,
+                    None => {
+                        return Err((
+                            Mode::Unknown,
+                            format!(
+                                "{app} is not running on the simulator (no pid), so its VM service URI \
+                                 cannot be told apart from other apps'; launch it with launch_app"
+                            ),
+                        ));
+                    }
+                }
+            }
+        };
         let Some(cmd) = self.ios_log_cmd(&self.cfg.flutter.ios_simulator_log_command, udid) else {
             return Err((
                 Mode::Unknown,
@@ -919,11 +947,7 @@ impl Engine {
         });
         loop {
             if let Ok(o) = crate::runner::run_ok(self.runner.as_ref(), &cmd).await {
-                let hit = match pid {
-                    Some(p) => discovery::find_last(&o.stdout, Some(p)),
-                    None => discovery::find_last(&o.stdout, None),
-                };
-                if let Some(u) = hit {
+                if let Some(u) = discovery::find_last(&o.stdout, Some(pid)) {
                     return Ok(u);
                 }
             }
@@ -2089,6 +2113,162 @@ mod tests {
         // WDA forwarder and VM service forwarder both killed.
         assert_eq!(runner.killed.lock().unwrap().len(), 2);
         assert!(e.leases.port_holder(vm_port).is_none());
+    }
+
+    /// An iOS simulator engine whose foreground app (per WebDriverAgent) is
+    /// `fg`, whose app containers are `container`, and whose log is `log`.
+    async fn sim_engine(
+        server: &MockServer,
+        fg: Value,
+        container: String,
+        log: String,
+    ) -> (Engine, FakeRunner) {
+        Mock::given(method("GET"))
+            .and(path("/wda/activeAppInfo"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": fg})))
+            .mount(server)
+            .await;
+        let runner = FakeRunner::new(move |c| {
+            let has = |a: &str| c.args.iter().any(|x| x == a);
+            Ok(if has("get_app_container") {
+                Output::ok(&container)
+            } else if has("launchctl") {
+                Output::ok(
+                    "PID\tStatus\tLabel\n\
+                     23113\t0\tUIKitApplication:dev.aat.other[aa][rb-legacy]\n\
+                     23200\t0\tUIKitApplication:dev.aat.sample[bb][rb-legacy]\n",
+                )
+            } else if has("show") {
+                Output::ok(&log)
+            } else {
+                Output::ok("")
+            })
+        });
+        let mut cfg = test_cfg();
+        cfg.ios.forward_command = Vec::new();
+        cfg.ios.wda_device_port = server.address().port();
+        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| false));
+        e.poll = Duration::from_millis(5);
+        e.forward_grace = Duration::from_millis(20);
+        (e, runner)
+    }
+
+    #[tokio::test]
+    async fn ios_simulator_picks_the_uri_of_the_app_under_test() {
+        use crate::flutter::vm::mock::MockVm;
+        let vm = MockVm::start(crate::flutter::tests::debug_app(&[])).await;
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let bundle = crate::lease::tests::temp_dir();
+        std::fs::create_dir_all(bundle.join("Frameworks/Flutter.framework")).unwrap();
+        // Another Flutter app printed its URI last; it must not be taken.
+        let log = format!(
+            "Timestamp               Ty Process[PID:TID]\n\
+             2026-12-17 21:56:25.953 Df Runner[23200:8bcde1] (Flutter) flutter: The Dart VM service is listening on http://127.0.0.1:{}/tok=/\n\
+             2026-12-17 21:56:30.001 Df Runner[23113:8bcde2] (Flutter) flutter: The Dart VM service is listening on http://127.0.0.1:1/other=/\n",
+            vm.port
+        );
+        // WebDriverAgent still reports SpringBoard: the pid comes from launchctl.
+        let (e, runner) = sim_engine(
+            &server,
+            json!({"bundleId": "com.apple.springboard", "pid": 50}),
+            bundle.display().to_string(),
+            log,
+        )
+        .await;
+        let v = e
+            .start_session(
+                Some("SIM-1".into()),
+                Some(Platform::Ios),
+                None,
+                Some("dev.aat.sample".into()),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["flutter"]["available"], true, "{v}");
+        assert_eq!(v["flutter"]["app"], "dev.aat.sample");
+        assert!(
+            runner
+                .lines()
+                .iter()
+                .any(|l| l.contains("simctl spawn SIM-1 launchctl list")),
+            "{:?}",
+            runner.lines()
+        );
+        assert!(
+            runner.spawn_lines().is_empty(),
+            "simulators need no forward"
+        );
+        e.end_session(None, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ios_simulator_skips_apps_without_flutter_framework() {
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let bundle = crate::lease::tests::temp_dir();
+        let (e, runner) = sim_engine(
+            &server,
+            json!({"bundleId": "dev.aat.sample", "pid": 23200}),
+            bundle.display().to_string(),
+            String::new(),
+        )
+        .await;
+        let v = e
+            .start_session(
+                Some("SIM-1".into()),
+                Some(Platform::Ios),
+                None,
+                Some("dev.aat.sample".into()),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["flutter"]["mode"], "not_flutter", "{v}");
+        assert!(!runner.lines().iter().any(|l| l.contains("log show")));
+        e.end_session(None, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ios_simulator_without_a_pid_does_not_guess() {
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let bundle = crate::lease::tests::temp_dir();
+        std::fs::create_dir_all(bundle.join("Frameworks/Flutter.framework")).unwrap();
+        let log = "2026-12-17 21:56:30.001 Df Runner[23113:8bcde2] (Flutter) flutter: \
+                   The Dart VM service is listening on http://127.0.0.1:1/other=/\n"
+            .to_string();
+        let (e, _) = sim_engine(
+            &server,
+            json!({"bundleId": "com.apple.springboard", "pid": 50}),
+            bundle.display().to_string(),
+            log,
+        )
+        .await;
+        let v = e
+            .start_session(
+                Some("SIM-1".into()),
+                Some(Platform::Ios),
+                None,
+                Some("dev.aat.unlaunched".into()),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let fl = &v["flutter"];
+        assert_eq!(fl["available"], false, "{v}");
+        assert!(
+            fl["capabilities"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("no pid"),
+            "{fl}"
+        );
+        e.end_session(None, false).await.unwrap();
     }
 
     #[tokio::test]

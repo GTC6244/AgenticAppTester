@@ -91,6 +91,17 @@ pub fn shows_flutter_engine(log: &str) -> bool {
     })
 }
 
+/// The pid of `bundle_id` in `launchctl list` output from inside a
+/// simulator (`<pid>\t<status>\tUIKitApplication:<bundle_id>[…]`).
+pub fn parse_launchctl_pid(out: &str, bundle_id: &str) -> Option<u32> {
+    let label = format!("UIKitApplication:{bundle_id}[");
+    out.lines().find_map(|l| {
+        let mut cols = l.split_whitespace();
+        let pid = cols.next()?.parse().ok()?;
+        cols.any(|c| c.starts_with(&label)).then_some(pid)
+    })
+}
+
 /// Parses `adb shell pidof` output (first pid).
 pub fn parse_pid(out: &str) -> Option<u32> {
     out.split_whitespace().next()?.parse().ok()
@@ -177,6 +188,20 @@ Dec 17 21:56:25.953 Runner(Flutter)[812] <Notice>: flutter: The Dart VM service 
         let u = parse_line("The Dart VM service is listening on http://[::1]:4444/a=/").unwrap();
         assert_eq!(u.port, 4444);
         assert!(parse_line("The Dart VM service is listening on nonsense").is_none());
+    }
+
+    #[test]
+    fn finds_a_simulator_apps_pid_in_launchctl_list() {
+        let out = "PID\tStatus\tLabel\n\
+                   -\t0\tUIKitApplication:dev.aat.sample[1a2b][rb-legacy]\n\
+                   23113\t0\tUIKitApplication:dev.aat.sample.extra[9f][rb-legacy]\n\
+                   23200\t0\tUIKitApplication:dev.aat.sample[3c4d][rb-legacy]\n";
+        assert_eq!(parse_launchctl_pid(out, "dev.aat.sample"), Some(23200));
+        assert_eq!(
+            parse_launchctl_pid(out, "dev.aat.sample.extra"),
+            Some(23113)
+        );
+        assert_eq!(parse_launchctl_pid(out, "com.other"), None);
     }
 
     #[test]
