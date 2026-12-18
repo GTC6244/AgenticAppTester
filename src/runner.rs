@@ -1,0 +1,359 @@
+//! Process execution behind a trait so every adb / iproxy / bt-kbd call can be
+//! faked in tests.
+
+use std::fmt;
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::io::AsyncWriteExt;
+
+use crate::error::{Result, ToolError, code};
+
+/// A command to run. When `sensitive` is set (e.g. it carries a PIN in its
+/// arguments or stdin) its `Debug` output and logs show only the program.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Cmd {
+    pub program: String,
+    pub args: Vec<String>,
+    pub stdin: Option<String>,
+    pub sensitive: bool,
+}
+
+impl Cmd {
+    pub fn new<I, S>(program: impl Into<String>, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+            stdin: None,
+            sensitive: false,
+        }
+    }
+
+    pub fn stdin(mut self, input: impl Into<String>) -> Self {
+        self.stdin = Some(input.into());
+        self
+    }
+
+    pub fn sensitive(mut self) -> Self {
+        self.sensitive = true;
+        self
+    }
+
+    /// Display form safe for logs and error messages.
+    pub fn display(&self) -> String {
+        if self.sensitive {
+            format!("{} <redacted arguments>", self.program)
+        } else {
+            let mut s = self.program.clone();
+            for a in &self.args {
+                s.push(' ');
+                s.push_str(a);
+            }
+            s
+        }
+    }
+}
+
+impl fmt::Debug for Cmd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Output {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Output {
+    pub fn ok(stdout: impl Into<String>) -> Self {
+        Self {
+            status: 0,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    pub fn fail(status: i32, stderr: impl Into<String>) -> Self {
+        Self {
+            status,
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+
+    pub fn success(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// A long-running child (helper instrumentation, port forwarder, WDA launch).
+pub trait Background: Send + Sync {
+    fn description(&self) -> String;
+    /// Stops the process (best effort).
+    fn kill(&mut self);
+}
+
+#[async_trait]
+pub trait CommandRunner: Send + Sync {
+    /// Runs a command to completion. Spawn failures (binary missing) are
+    /// transport errors; a non-zero exit is returned as `Output`.
+    async fn run(&self, cmd: &Cmd) -> Result<Output>;
+    /// Starts a long-running process and returns a handle that kills it.
+    async fn spawn(&self, cmd: &Cmd) -> Result<Box<dyn Background>>;
+}
+
+/// Runs `cmd` and turns a non-zero exit into a transport error.
+pub async fn run_ok(runner: &dyn CommandRunner, cmd: &Cmd) -> Result<Output> {
+    let out = runner.run(cmd).await?;
+    if out.success() {
+        Ok(out)
+    } else {
+        let stderr = if cmd.sensitive {
+            String::from("<output redacted>")
+        } else {
+            out.stderr.trim().to_string()
+        };
+        Err(ToolError::transport(
+            code::COMMAND_FAILED,
+            format!("`{}` exited with {}: {stderr}", cmd.display(), out.status),
+        ))
+    }
+}
+
+/// Real implementation using `tokio::process`.
+pub struct SystemRunner {
+    pub timeout: Duration,
+}
+
+impl Default for SystemRunner {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(120),
+        }
+    }
+}
+
+fn spawn_error(cmd: &Cmd, e: std::io::Error) -> ToolError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        ToolError::transport(
+            code::COMMAND_NOT_FOUND,
+            format!("`{}` not found", cmd.program),
+        )
+        .with_hint("Install it or set its path in the config file.")
+    } else {
+        ToolError::transport(
+            code::COMMAND_FAILED,
+            format!("failed to start `{}`: {e}", cmd.program),
+        )
+    }
+}
+
+#[async_trait]
+impl CommandRunner for SystemRunner {
+    async fn run(&self, cmd: &Cmd) -> Result<Output> {
+        tracing::debug!(command = %cmd.display(), "run");
+        let mut command = tokio::process::Command::new(&cmd.program);
+        command
+            .args(&cmd.args)
+            .stdin(if cmd.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(|e| spawn_error(cmd, e))?;
+        if let (Some(input), Some(mut pipe)) = (&cmd.stdin, child.stdin.take()) {
+            pipe.write_all(input.as_bytes())
+                .await
+                .map_err(|e| ToolError::transport(code::COMMAND_FAILED, e.to_string()))?;
+            drop(pipe);
+        }
+        let out = tokio::time::timeout(self.timeout, child.wait_with_output())
+            .await
+            .map_err(|_| {
+                ToolError::transport(
+                    code::COMMAND_FAILED,
+                    format!("`{}` timed out after {:?}", cmd.display(), self.timeout),
+                )
+            })?
+            .map_err(|e| ToolError::transport(code::COMMAND_FAILED, e.to_string()))?;
+        Ok(Output {
+            status: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+
+    async fn spawn(&self, cmd: &Cmd) -> Result<Box<dyn Background>> {
+        tracing::info!(command = %cmd.display(), "spawn background process");
+        let child = tokio::process::Command::new(&cmd.program)
+            .args(&cmd.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| spawn_error(cmd, e))?;
+        Ok(Box::new(SystemChild {
+            desc: cmd.display(),
+            child,
+        }))
+    }
+}
+
+struct SystemChild {
+    desc: String,
+    child: tokio::process::Child,
+}
+
+impl Background for SystemChild {
+    fn description(&self) -> String {
+        self.desc.clone()
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+#[cfg(test)]
+pub mod fake {
+    //! Scriptable fake runner that records every invocation.
+
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    type Responder = dyn Fn(&Cmd) -> Result<Output> + Send + Sync;
+
+    #[derive(Clone)]
+    pub struct FakeRunner {
+        pub runs: Arc<Mutex<Vec<Cmd>>>,
+        pub spawns: Arc<Mutex<Vec<Cmd>>>,
+        pub killed: Arc<Mutex<Vec<String>>>,
+        responder: Arc<Responder>,
+    }
+
+    impl Default for FakeRunner {
+        fn default() -> Self {
+            Self::new(|_| Ok(Output::ok("")))
+        }
+    }
+
+    impl FakeRunner {
+        pub fn new(f: impl Fn(&Cmd) -> Result<Output> + Send + Sync + 'static) -> Self {
+            Self {
+                runs: Default::default(),
+                spawns: Default::default(),
+                killed: Default::default(),
+                responder: Arc::new(f),
+            }
+        }
+
+        /// Each run as "program arg1 arg2 ..." (unredacted, for assertions).
+        pub fn lines(&self) -> Vec<String> {
+            self.runs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    std::iter::once(c.program.clone())
+                        .chain(c.args.iter().cloned())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        }
+
+        pub fn spawn_lines(&self) -> Vec<String> {
+            self.spawns
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    std::iter::once(c.program.clone())
+                        .chain(c.args.iter().cloned())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        }
+    }
+
+    struct FakeChild {
+        desc: String,
+        killed: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Background for FakeChild {
+        fn description(&self) -> String {
+            self.desc.clone()
+        }
+        fn kill(&mut self) {
+            self.killed.lock().unwrap().push(self.desc.clone());
+        }
+    }
+
+    #[async_trait]
+    impl CommandRunner for FakeRunner {
+        async fn run(&self, cmd: &Cmd) -> Result<Output> {
+            self.runs.lock().unwrap().push(cmd.clone());
+            (self.responder)(cmd)
+        }
+
+        async fn spawn(&self, cmd: &Cmd) -> Result<Box<dyn Background>> {
+            self.spawns.lock().unwrap().push(cmd.clone());
+            Ok(Box::new(FakeChild {
+                desc: cmd.display(),
+                killed: self.killed.clone(),
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_commands_are_redacted_in_debug() {
+        let c = Cmd::new("adb", ["shell", "input", "text", "1234"]).sensitive();
+        assert!(!format!("{c:?}").contains("1234"));
+        let c = Cmd::new("adb", ["devices"]);
+        assert_eq!(format!("{c:?}"), "adb devices");
+    }
+
+    #[tokio::test]
+    async fn run_ok_maps_failures_to_transport_and_redacts() {
+        let r = fake::FakeRunner::new(|_| Ok(Output::fail(1, "bad 1234")));
+        let e = run_ok(&r, &Cmd::new("adb", ["x"])).await.unwrap_err();
+        assert!(e.is_transport());
+        assert!(e.message.contains("bad 1234"));
+        let e = run_ok(&r, &Cmd::new("adb", ["1234"]).sensitive())
+            .await
+            .unwrap_err();
+        assert!(!e.message.contains("1234"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn system_runner_reports_missing_binary_as_transport() {
+        let e = SystemRunner::default()
+            .run(&Cmd::new(
+                "definitely-not-a-binary-aat",
+                Vec::<String>::new(),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code::COMMAND_NOT_FOUND);
+        assert!(e.is_transport());
+    }
+}

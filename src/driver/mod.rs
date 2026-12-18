@@ -1,0 +1,265 @@
+//! Platform-neutral driver interface over the on-device helper.
+
+pub mod android;
+pub mod ios;
+
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::error::{Result, ToolError, code};
+use crate::helper::{HelperClient, element_id};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    Android,
+    Ios,
+}
+
+/// Element locator strategies exposed to the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Locator {
+    /// Android resource-id (e.g. `com.app:id/login`); iOS accessibility identifier.
+    Id,
+    /// Android content-desc; iOS accessibility id / name.
+    AccessibilityId,
+    /// Exact visible text (Android `text`; iOS label, value or name).
+    Text,
+    /// Class name, e.g. `android.widget.Button` / `XCUIElementTypeButton`.
+    Class,
+    Xpath,
+    /// iOS NSPredicate string (iOS only).
+    Predicate,
+    /// iOS class chain (iOS only).
+    ClassChain,
+    /// Android UiSelector, e.g. `new UiSelector().text("OK")` (Android only).
+    Uiselector,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    pub fn center(&self) -> (f64, f64) {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+
+    fn from_value(v: &Value) -> Result<Self> {
+        serde_json::from_value(v.clone())
+            .map_err(|e| ToolError::transport(code::HELPER_PROTOCOL, format!("bad rect {v}: {e}")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Element(String),
+    Point(f64, f64),
+}
+
+#[async_trait]
+pub trait DeviceDriver: Send + Sync {
+    fn platform(&self) -> Platform;
+    fn session_id(&self) -> Option<String>;
+    /// Creates a helper session; optionally launches `app_id`.
+    async fn start_session(&self, app_id: Option<&str>) -> Result<String>;
+    async fn end_session(&self) -> Result<()>;
+    /// Raw XML page source.
+    async fn source(&self) -> Result<String>;
+    async fn find_elements(&self, by: Locator, value: &str) -> Result<Vec<String>>;
+    async fn element_text(&self, id: &str) -> Result<String>;
+    async fn element_rect(&self, id: &str) -> Result<Rect>;
+    async fn element_attribute(&self, id: &str, name: &str) -> Result<Value>;
+    async fn click(&self, id: &str) -> Result<()>;
+    async fn tap(&self, x: f64, y: f64) -> Result<()>;
+    /// Types into `id`, or into the focused element when `None`.
+    async fn type_text(&self, id: Option<&str>, text: &str) -> Result<()>;
+    async fn clear(&self, id: &str) -> Result<()>;
+    async fn swipe(&self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> Result<()>;
+    async fn long_press(&self, target: Target, duration_ms: u64) -> Result<()>;
+    async fn press_key(&self, key: &str) -> Result<()>;
+    async fn launch_app(&self, app_id: &str) -> Result<()>;
+    async fn terminate_app(&self, app_id: &str) -> Result<()>;
+    async fn active_app(&self) -> Result<Value>;
+    /// Base64 PNG.
+    async fn screenshot(&self) -> Result<String>;
+}
+
+/// Session bookkeeping shared by both drivers.
+pub(crate) struct W3cSession {
+    pub client: HelperClient,
+    id: Mutex<Option<String>>,
+}
+
+impl W3cSession {
+    pub fn new(client: HelperClient) -> Self {
+        Self {
+            client,
+            id: Mutex::new(None),
+        }
+    }
+
+    pub fn get_id(&self) -> Option<String> {
+        self.id.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn set_id(&self, id: Option<String>) {
+        *self.id.lock().unwrap_or_else(|p| p.into_inner()) = id;
+    }
+
+    /// `/session/<id><suffix>`, or a `no_session` error.
+    pub fn path(&self, suffix: &str) -> Result<String> {
+        let id = self.get_id().ok_or_else(|| {
+            ToolError::app(code::NO_SESSION, "no helper session")
+                .with_hint("Call start_session first.")
+        })?;
+        Ok(format!("/session/{id}{suffix}"))
+    }
+
+    pub async fn get(&self, suffix: &str) -> Result<Value> {
+        self.client.get(&self.path(suffix)?).await
+    }
+
+    pub async fn post(&self, suffix: &str, body: Value) -> Result<Value> {
+        self.client.post(&self.path(suffix)?, body).await
+    }
+
+    pub async fn end(&self) -> Result<()> {
+        if let Some(id) = self.get_id() {
+            self.set_id(None);
+            self.client.delete(&format!("/session/{id}")).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn find(&self, body: Value) -> Result<Vec<String>> {
+        let v = self.post("/elements", body).await?;
+        let arr = v.as_array().ok_or_else(|| {
+            ToolError::transport(
+                code::HELPER_PROTOCOL,
+                format!("expected element array, got {v}"),
+            )
+        })?;
+        Ok(arr.iter().filter_map(element_id).collect())
+    }
+
+    pub async fn rect(&self, id: &str) -> Result<Rect> {
+        Rect::from_value(&self.get(&format!("/element/{id}/rect")).await?)
+    }
+
+    pub async fn text(&self, id: &str) -> Result<String> {
+        let v = self.get(&format!("/element/{id}/text")).await?;
+        Ok(v.as_str().unwrap_or_default().to_string())
+    }
+}
+
+fn as_string(v: Value) -> Result<String> {
+    match v {
+        Value::String(s) => Ok(s),
+        other => Err(ToolError::transport(
+            code::HELPER_PROTOCOL,
+            format!("expected string, got {other}"),
+        )),
+    }
+}
+
+/// W3C pointer action sequence for a single touch finger.
+pub fn touch_actions(steps: Vec<Value>) -> Value {
+    json!({
+        "actions": [{
+            "type": "pointer",
+            "id": "finger1",
+            "parameters": {"pointerType": "touch"},
+            "actions": steps,
+        }]
+    })
+}
+
+pub fn move_to(x: f64, y: f64, duration_ms: u64) -> Value {
+    json!({"type": "pointerMove", "duration": duration_ms, "x": x.round() as i64, "y": y.round() as i64})
+}
+
+pub fn down() -> Value {
+    json!({"type": "pointerDown", "button": 0})
+}
+
+pub fn up() -> Value {
+    json!({"type": "pointerUp", "button": 0})
+}
+
+pub fn pause(ms: u64) -> Value {
+    json!({"type": "pause", "duration": ms})
+}
+
+/// Quotes a string as an XPath 1.0 literal.
+pub fn xpath_literal(s: &str) -> String {
+    if !s.contains('\'') {
+        format!("'{s}'")
+    } else if !s.contains('"') {
+        format!("\"{s}\"")
+    } else {
+        let parts: Vec<String> = s.split('\'').map(|p| format!("'{p}'")).collect();
+        format!("concat({})", parts.join(", \"'\", "))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use serde_json::Value;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Expects exactly one `verb path` request (optionally with `body`) and
+    /// replies `{"value": reply}`. Verified when the server drops.
+    pub async fn expect(
+        server: &MockServer,
+        verb: &str,
+        p: &str,
+        body: Option<Value>,
+        reply: Value,
+    ) {
+        let mut m = Mock::given(method(verb)).and(path(p.to_string()));
+        if let Some(b) = body {
+            m = m.and(body_json(b));
+        }
+        m.respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "value": reply })),
+        )
+        .expect(1)
+        .named(format!("{verb} {p}"))
+        .mount(server)
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xpath_literals() {
+        assert_eq!(xpath_literal("OK"), "'OK'");
+        assert_eq!(xpath_literal("it's"), "\"it's\"");
+        assert_eq!(xpath_literal("a'b\"c"), "concat('a', \"'\", 'b\"c')");
+    }
+
+    #[test]
+    fn rect_center() {
+        let r = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        assert_eq!(r.center(), (60.0, 45.0));
+    }
+}

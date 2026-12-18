@@ -1,0 +1,269 @@
+# Agentic serving App tester
+
+`agentic-app-tester` is an MCP server (stdio, Rust, [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk))
+that lets an agent drive native mobile apps through each platform's own UI-automation framework, instead of
+guessing from screenshots. It reads the real UI hierarchy, finds elements, taps, types and swipes, and it can
+unlock the device's secure lock screen with a PIN, on both Android and iOS, through one `unlock_device` tool.
+
+There is no test language and no code generation. The server only exposes the framework primitives as tools.
+
+## Architecture
+
+```text
+agent ──MCP/stdio──▶ agentic-app-tester
+                       │
+                       ├─ transport   per-device host port ─▶ adb forward / iproxy ─▶ on-device helper
+                       │                Android: 127.0.0.1:82xx ─▶ device:6790  appium-uiautomator2-server
+                       │                iOS:     127.0.0.1:81xx ─▶ device:8100  WebDriverAgent
+                       ├─ helper      W3C/JSONWP HTTP client + typed error model (transport vs app)
+                       ├─ driver      DeviceDriver trait: AndroidUiA2Driver, IosWdaDriver
+                       ├─ uitree      XML page source ─▶ compact annotated outline
+                       ├─ unlock      PinUnlocker trait: AdbPinUnlocker, Esp32PinUnlocker (bt-kbd)
+                       └─ mcp         tool definitions
+                                         │
+                       helper ─▶ UiAutomator / XCUITest ─▶ app under test (AUT)
+```
+
+| Module | Path | Role |
+|---|---|---|
+| `runner` | `src/runner.rs` | `CommandRunner` trait (real: `tokio::process`; fake in tests). Commands carrying a PIN are marked sensitive and redacted. |
+| `transport` | `src/transport/` | adb wrapper, `PortAllocator` (Android 8200–8299, iOS 8100–8199), forward setup/teardown, launching the helper when `/status` does not answer. |
+| `helper` | `src/helper.rs` | HTTP client against a base URL; returns `value` and classifies errors. |
+| `driver` | `src/driver/` | `DeviceDriver` trait and the route mapping for UiA2 and WDA. |
+| `uitree` | `src/uitree.rs` | Parses UiA2/WDA XML into a compact outline; local filtering. |
+| `unlock` | `src/unlock/` | `PinUnlocker` trait; adb key-event sequence and ESP32 keyboard. |
+| `engine` | `src/engine.rs` | One session per device: port, helper client, driver, unlocker. |
+| `mcp` | `src/mcp.rs` | rmcp tool router; shapes results and errors. |
+
+## Setup
+
+Build:
+
+```sh
+cargo build --release
+# binary: target/release/agentic-app-tester
+```
+
+Register it with your MCP client, e.g. Claude Code:
+
+```sh
+claude mcp add app-tester -- /path/to/agentic-app-tester --config ~/.config/agentic-app-tester/config.toml
+```
+
+### Android: UiAutomator2 server
+
+1. Install `adb` (Android platform-tools) and enable USB debugging on the device (or use an emulator).
+2. Download both APKs from the [appium-uiautomator2-server releases](https://github.com/appium/appium-uiautomator2-server/releases)
+   (v10.6.x), and install them:
+
+   ```sh
+   adb install -r -g appium-uiautomator2-server-v10.6.x.apk
+   adb install -r -g appium-uiautomator2-server-debug-androidTest.apk
+   ```
+
+   Alternatively, set `android.server_apk` and `android.test_apk` in the config, and `start_session` installs
+   them when they are missing.
+3. `start_session` forwards a host port (8200+) to device port 6790. If `/status` does not answer, it launches:
+
+   ```sh
+   adb shell am instrument -w -e disableAnalytics true \
+     io.appium.uiautomator2.server.test/androidx.test.runner.AndroidJUnitRunner
+   ```
+
+   Only one UiAutomation client can run at a time. Stop any Appium server that is using the device.
+
+### iOS: WebDriverAgent
+
+Building and signing WDA is manual and out of scope for this tool.
+
+1. Clone [WebDriverAgent](https://github.com/appium/WebDriverAgent) (v16.x), open `WebDriverAgent.xcodeproj`, set
+   your team and a unique bundle id for `WebDriverAgentRunner`, then build for testing:
+
+   ```sh
+   xcodebuild -project WebDriverAgent.xcodeproj -scheme WebDriverAgentRunner \
+     -destination 'id=<UDID>' -derivedDataPath /tmp/wda build-for-testing
+   ```
+
+   On the phone, trust the developer certificate (Settings > General > VPN & Device Management).
+2. Launch WDA in any of these ways, or set `ios.wda_launch_command` so `start_session` launches it for you:
+   - `xcodebuild … -scheme WebDriverAgentRunner -destination 'id=<UDID>' test-without-building`
+   - go-ios: `ios runwda --udid=<UDID>`
+   - pymobiledevice3: `pymobiledevice3 developer dvt launch <WDA bundle id>`
+3. Port forwarding defaults to `iproxy <host_port>:8100 -u <UDID>` (from libimobiledevice). Other options:
+
+   ```toml
+   forward_command = ["ios", "forward", "{host_port}", "{device_port}", "--udid={udid}"]           # go-ios
+   forward_command = ["pymobiledevice3", "usbmux", "forward", "--serial", "{udid}", "{host_port}", "{device_port}"]
+   forward_command = []   # simulator: WDA already listens on the host (host port defaults to wda_device_port)
+   ```
+
+### iOS PIN entry: ESP32 Bluetooth keyboard
+
+XCUITest cannot type on the iOS passcode screen. A paired Bluetooth HID keyboard can. Use the
+[ESP32-BT-Keyboard](https://github.com/GTC6244/ESP32-BT-Keyboard) firmware and its `bt-kbd` host driver. Both
+already work, and this project does not modify them.
+
+1. Flash the firmware, plug the ESP32 into the host over USB, and install `bt-kbd`
+   (`cargo install --path cli` in that repository).
+2. Pair the iPhone with the keyboard in Settings > Bluetooth. `bt-kbd --port <serial> status` should print
+   `connected`.
+3. Set `ios.bt_kbd` (the binary path) and the serial port, either `ios.bt_kbd_port` or a per-device
+   `bt_kbd_port` when you have one board per phone.
+
+`unlock_device` on iOS runs:
+
+```text
+bt-kbd [--port P] status                   # must be "connected"
+bt-kbd [--port P] key space                # wake (or WDA /wda/unlock if ios.wake = "wda_unlock")
+bt-kbd [--port P] --timeout T type -       # PIN on stdin (+ "\n" when alphanumeric = true)
+```
+
+The PIN goes over stdin, never in argv. Lock state is read from WDA `/wda/locked` before and after unlocking.
+So on iOS `unlock_device` needs a session (`start_session` works on a locked phone). Without one it refuses with
+`no_session`, rather than typing the passcode blind into whatever app might have focus.
+
+On Android, `unlock_device` uses adb with a short delay between steps, because typing too fast drops digits:
+`dumpsys window` (to check lock state) → `input keyevent KEYCODE_WAKEUP` → `wm dismiss-keyguard` →
+`input text <pin>` → `input keyevent KEYCODE_ENTER` → `dumpsys window` (to verify).
+
+## Configuration
+
+The config file is TOML. It is read from `--config <path>`, then `$AAT_CONFIG`, then
+`~/.config/agentic-app-tester/config.toml`. Every key is optional. The defaults are:
+
+```toml
+[android]
+adb = "adb"
+helper_device_port = 6790
+port_range = [8200, 8299]
+# server_apk = "/path/appium-uiautomator2-server-v10.6.0.apk"
+# test_apk   = "/path/appium-uiautomator2-server-debug-androidTest.apk"
+startup_timeout_secs = 30
+unlock_step_delay_ms = 300
+
+[ios]
+wda_device_port = 8100
+port_range = [8100, 8199]
+forward_command = ["iproxy", "{host_port}:{device_port}", "-u", "{udid}"]
+wda_launch_command = []          # e.g. ["ios", "runwda", "--udid={udid}"]
+list_command = ["idevice_id", "-l"]
+startup_timeout_secs = 60
+bt_kbd = "bt-kbd"
+# bt_kbd_port = "/dev/cu.usbserial-0001"
+bt_kbd_timeout_secs = 10
+unlock_step_delay_ms = 500
+wake = "key_space"               # or "wda_unlock"
+
+[devices."emulator-5554"]
+pin = "1234"                     # optional; never logged
+
+[devices."00008110-001A2B3C4D5E"]
+pin = "123456"
+alphanumeric = false             # true: press Enter after typing
+bt_kbd_port = "/dev/cu.usbserial-0002"
+host_port = 8105                 # optional fixed host port
+```
+
+Environment overrides: `AAT_ADB`, `AAT_BT_KBD`, `AAT_BT_KBD_PORT`. Log level: `AAT_LOG` (default `info`). Logs go
+to stderr, because stdout carries MCP.
+
+## Tools
+
+Every tool takes an optional `device` (adb serial or iOS UDID). You can leave it out when only one session (or
+one connected device) exists.
+
+| Tool | Purpose |
+|---|---|
+| `list_devices` | Lists Android devices from adb, iOS UDIDs, and active sessions. |
+| `start_session` | `device?`, `platform?`, `app_id?`, `port?`, `launch_helper?`. Allocates a port, forwards, ensures the helper is up, creates a session, and optionally launches the app. |
+| `end_session` | `stop_helper?` (default false). Deletes the session and removes the forward. |
+| `get_ui_tree` | Compact annotated outline. `raw=true` returns the XML; `filter_by`/`filter_value` return only matching nodes. |
+| `find_elements` | `by` (`id`, `accessibility_id`, `text`, `class`, `xpath`, `predicate`/`class_chain` on iOS, `uiselector` on Android) and `value`. Returns element IDs with text and rect. |
+| `get_element` | `element_id`, `attributes?`. Returns text, rect and the requested attributes. |
+| `tap` | `element_id`, or `x` and `y`. |
+| `type_text` | `text`, `element_id?` (without it, types into the focused element). |
+| `clear` | `element_id`. |
+| `swipe` | `from_x`, `from_y`, `to_x`, `to_y`, `duration_ms?`. |
+| `long_press` | `element_id`, or `x` and `y`; `duration_ms?`. |
+| `press_key` | `back` (Android only), `home`, `enter`, `delete`, `tab`, `space`, `volume_up`/`volume_down`, `menu`, `app_switch`, or `keycode:<n>` (Android). |
+| `launch_app` / `terminate_app` | `app_id`: an Android package (or `package/activity`; letters, digits, `_` and `.` only, because it goes through `adb shell`) or an iOS bundle id. |
+| `get_active_app` | Returns the foreground app. |
+| `is_locked` / `lock_device` | Lock state, and locking the screen. |
+| `unlock_device` | `pin?`, which falls back to the configured PIN. Uses adb on Android and the ESP32 keyboard on iOS. |
+| `screenshot` | PNG. A fallback only. |
+
+Example `get_ui_tree` output (Flutter app on Android):
+
+```text
+View label="Welcome back" [40,200 1000x100]
+EditText id=email_field [40,400 1000x120] {clickable,editable}
+Button label="Log in" id=login_button [40,600 1000x120] {clickable}
+```
+
+## Operational rules
+
+- **The helper and the AUT have separate lifecycles.** The helper (UiA2 server or WDA) is infrastructure, and
+  it outlives sessions. `end_session` keeps it running unless you pass `stop_helper=true`. Restarting or
+  crashing the app under test does not require restarting the helper; use `launch_app`.
+- **Element IDs are ephemeral.** IDs from `find_elements` are only valid for the UI state they were read from.
+  After navigation, re-rendering or any UI change, query again. A `stale_element` error means: re-read, don't
+  retry with the same ID.
+- **Each device is isolated.** Every device gets its own host port: Android from 8200 up, forwarded to 6790;
+  iOS from 8100 up, forwarded to 8100. Each also gets its own session, helper processes and unlocker. Two
+  devices never share a port. Always pass `device` when you are driving more than one.
+- **Transport failures and app failures are reported differently.** Every error result is
+  `{"error": {"kind", "code", "message", "hint"}}`:
+  - `kind: "transport"` means the plumbing broke: the forward dropped, the helper crashed or is not installed,
+    WDA is unsigned or unreachable, adb/iproxy/bt-kbd is missing, or the keyboard is not connected
+    (`helper_unreachable`, `helper_start_failed`, `session_lost`, `command_failed`, `keyboard_not_connected`,
+    …). Recover with `end_session` then `start_session`. Do not blame the app.
+  - `kind: "app"` means the device answered, but the request failed against the app: `no_such_element`,
+    `stale_element`, `app_crashed`, `unlock_failed` (wrong PIN?), `invalid_argument`, `no_session`. Re-read
+    the UI, relaunch the app, or fix the arguments.
+- **PINs are never logged.** They go through stdin to `bt-kbd`. The adb command that carries a PIN is
+  redacted in logs and errors. It still travels as an argument (`adb shell input text <pin>`), though, so other
+  local users can see it in the process list while that command runs (tracked in #10). rmcp's own logging is
+  capped at `warn`, so request payloads are not logged.
+  Repeated wrong PINs can lock out or wipe a device, so check `unlock_failed` before you retry.
+
+## Flutter apps
+
+Flutter draws its own pixels, so the native tree contains only Flutter's **semantics nodes**. Reads still go
+through UiAutomator2/WDA, and the app is never modified.
+
+- **Android:** nodes are mostly `android.view.View`, with the label in `content-desc` (sometimes several lines
+  joined with `\n`) and an empty `text`. **iOS:** nodes are `XCUIElementTypeOther`, `Button`, `StaticText` and
+  so on, each with a `label`.
+- **Turning semantics on:** Flutter only builds the semantics tree when an accessibility service is active. The
+  UiAutomator2 server registers as an accessibility (UiAutomation) service, which makes Flutter turn its
+  semantics on. On iOS, XCUITest does the same. The first read right after launch can still be empty, so
+  `get_ui_tree` re-fetches once when the tree is (nearly) empty, and adds a note if it is still empty.
+- **Stable ids:** add `Semantics(identifier: 'login_button', child: …)` (Flutter 3.19+). It shows up as
+  `resource-id` on Android and `accessibilityIdentifier` (WDA `name`) on iOS. Find it with
+  `find_elements { by: "id", value: "login_button" }` on both platforms. A bare id matches the exact
+  resource-id, or `<pkg>:id/<id>` for native views.
+- **Labels and text:** `by: "accessibility_id"` matches content-desc on Android, and name or label on iOS.
+  `by: "text"` matches `text` or `content-desc` on Android, and label, value or name on iOS. Use `text` when
+  you are not sure which one a widget uses.
+- `ValueKey`/`Key` values are **not** exposed to native accessibility. They only show up in Flutter Driver /
+  `integration_test`. To make a keyed widget findable, wrap it in `Semantics(identifier: …)` or give it a
+  `semanticsLabel`/`Tooltip`.
+- **Limits:** widgets without semantics are invisible to this tool, for example `CustomPaint`, canvases, games,
+  or anything wrapped in `ExcludeSemantics`. `MergeSemantics` collapses children into one node. Use
+  coordinates from a parent node's rect, or `screenshot` as a fallback. Platform views (WebView, maps) show
+  their own native nodes.
+
+## Development
+
+```sh
+cargo build
+cargo test                               # no device needed: mocked helper HTTP server + fake command runner
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+The tests cover the route mapping for both drivers, port allocation, error classification, the adb unlock
+command sequence, the `bt-kbd` invocation, transport setup and teardown, and parsing of Flutter-style trees.
+
+Out of scope: building or signing WDA, CI with real devices, WebView/hybrid contexts, and test
+recording/codegen.
