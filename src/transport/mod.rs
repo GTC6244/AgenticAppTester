@@ -15,6 +15,7 @@ use crate::config::{AndroidConfig, IosConfig, expand};
 use crate::error::{Result, ToolError, code};
 use crate::helper::HelperClient;
 use crate::runner::{Background, Cmd, CommandRunner};
+use crate::wda::{Target, WdaProvisioner};
 
 use adb::{Adb, UIA2_SERVER_PKG, UIA2_TEST_PKG};
 
@@ -26,6 +27,11 @@ pub struct HelperProcesses {
     /// Helper launcher (UiA2 instrumentation / WDA xcodebuild). Survives
     /// `end_session` unless `stop_helper` is requested.
     pub helper: Option<Box<dyn Background>>,
+    /// Host port a provisioned simulator WDA listens on (reused by the next
+    /// session, since that WDA keeps running).
+    pub wda_port: Option<u16>,
+    /// Stops a provisioned WDA that outlives its launcher (simulators).
+    pub helper_stop: Option<Cmd>,
 }
 
 impl HelperProcesses {
@@ -38,6 +44,8 @@ impl HelperProcesses {
         if let Some(mut p) = self.helper.take() {
             p.kill();
         }
+        self.wda_port = None;
+        self.helper_stop = None;
     }
     pub fn forwarder_pid(&self) -> Option<u32> {
         self.forwarder.as_ref().and_then(|p| p.pid())
@@ -159,6 +167,9 @@ pub struct IosTransport {
     pub poll: Duration,
     /// How long to wait for an already-running WDA after starting the forwarder.
     pub forward_grace: Duration,
+    /// Builds / installs / launches WDA when `/status` fails (`[ios.wda]`).
+    /// `None` keeps the `wda_launch_command` behaviour.
+    pub provisioner: Option<Arc<dyn WdaProvisioner>>,
 }
 
 impl IosTransport {
@@ -183,12 +194,42 @@ impl IosTransport {
         procs: &mut HelperProcesses,
     ) -> Result<HelperClient> {
         let client = HelperClient::for_port(host_port);
-        if let Some(cmd) = self.template(&self.cfg.forward_command, udid, host_port) {
+        let simulator = match &self.provisioner {
+            Some(_) => crate::wda::is_simulator(self.runner.as_ref(), udid).await,
+            None => false,
+        };
+        // A provisioned simulator's WDA listens on the host port itself.
+        if !simulator && let Some(cmd) = self.template(&self.cfg.forward_command, udid, host_port) {
             procs.kill_forwarder();
             procs.forwarder = Some(self.runner.spawn(&cmd).await?);
         }
         if wait_ready(&client, self.forward_grace, self.poll).await {
             return Ok(client);
+        }
+        if let Some(p) = self.provisioner.as_ref().filter(|_| launch_helper) {
+            procs.kill_helper();
+            let target = Target {
+                udid: udid.to_string(),
+                simulator,
+                port: if simulator {
+                    host_port
+                } else {
+                    self.cfg.wda_device_port
+                },
+            };
+            let timeout = Duration::from_secs(self.cfg.wda.launch_timeout_secs);
+            return match p.ensure_running(&target, &client, timeout, self.poll).await {
+                Ok(child) => {
+                    procs.helper = Some(child);
+                    procs.wda_port = simulator.then_some(host_port);
+                    procs.helper_stop = p.stop_command(&target);
+                    Ok(client)
+                }
+                Err(e) => {
+                    procs.kill_forwarder();
+                    Err(e)
+                }
+            };
         }
         let launch = self.template(&self.cfg.wda_launch_command, udid, host_port);
         match launch {
@@ -223,10 +264,17 @@ impl IosTransport {
         }
     }
 
-    pub fn teardown(&self, stop_helper: bool, procs: &mut HelperProcesses) {
+    pub async fn teardown(&self, stop_helper: bool, procs: &mut HelperProcesses) {
         procs.kill_forwarder();
         if stop_helper {
+            // Killing `simctl launch` leaves the simulator app running.
+            let stop = procs.helper_stop.take();
             procs.kill_helper();
+            if let Some(cmd) = stop
+                && let Err(e) = self.runner.run(&cmd).await
+            {
+                tracing::warn!(error = %e, "stopping WebDriverAgent failed");
+            }
         }
     }
 }
@@ -363,6 +411,7 @@ mod tests {
             cfg: IosConfig::default(),
             poll: Duration::from_millis(10),
             forward_grace: Duration::from_millis(50),
+            provisioner: None,
         };
         let mut procs = HelperProcesses::default();
         let c = t.setup("UDID-1", port, true, &mut procs).await.unwrap();
@@ -371,7 +420,7 @@ mod tests {
             runner.spawn_lines(),
             [format!("iproxy {port}:8100 -u UDID-1")]
         );
-        t.teardown(false, &mut procs);
+        t.teardown(false, &mut procs).await;
         assert_eq!(runner.killed.lock().unwrap().len(), 1);
     }
 
@@ -388,6 +437,7 @@ mod tests {
             cfg: cfg.clone(),
             poll: Duration::from_millis(5),
             forward_grace: Duration::from_millis(5),
+            provisioner: None,
         };
         let e = t
             .setup("U", port, true, &mut HelperProcesses::default())
@@ -409,5 +459,143 @@ mod tests {
                 .spawn_lines()
                 .contains(&"ios runwda --udid=U".to_string())
         );
+    }
+
+    /// `/status` answers only once WDA has been launched.
+    struct Gate(Arc<std::sync::atomic::AtomicBool>);
+
+    impl wiremock::Respond for Gate {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"value": {"ready": true}}))
+            } else {
+                ResponseTemplate::new(503)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ios_provisioner_builds_once_and_relaunches_without_rebuilding() {
+        use crate::config::{WdaBackend, WdaConfig};
+        use crate::wda::xcode::tests::{wda_checkout, xcode_response};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let up = Arc::new(AtomicBool::new(false));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/status"))
+            .respond_with(Gate(up.clone()))
+            .mount(&server)
+            .await;
+        let port = server.address().port();
+        let up2 = up.clone();
+        let runner = FakeRunner::new(|c| xcode_response(c, None)).with_spawn(move |c| {
+            if c.args.first().map(String::as_str) == Some("test-without-building") {
+                up2.store(true, Ordering::SeqCst);
+            }
+            (String::new(), None)
+        });
+        let wda = WdaConfig {
+            provisioner: WdaBackend::Xcodebuild,
+            project_dir: Some(wda_checkout()),
+            cache_dir: Some(crate::lease::tests::temp_dir()),
+            team_id: Some("TEAM123456".into()),
+            bundle_id: Some("com.example.WebDriverAgentRunner".into()),
+            ..Default::default()
+        };
+        let runner_arc: Arc<dyn CommandRunner> = Arc::new(runner.clone());
+        let t = IosTransport {
+            runner: runner_arc.clone(),
+            provisioner: crate::wda::from_config(&wda, runner_arc),
+            cfg: IosConfig {
+                wda,
+                ..Default::default()
+            },
+            poll: Duration::from_millis(5),
+            forward_grace: Duration::from_millis(20),
+        };
+        let builds = || {
+            runner
+                .lines()
+                .iter()
+                .filter(|l| l.contains("build-for-testing"))
+                .count()
+        };
+
+        // Without launch_helper nothing is built.
+        let e = t
+            .setup(
+                "00008030-0001",
+                port,
+                false,
+                &mut HelperProcesses::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code::HELPER_UNREACHABLE);
+        assert_eq!(builds(), 0);
+
+        let mut procs = HelperProcesses::default();
+        t.setup("00008030-0001", port, true, &mut procs)
+            .await
+            .unwrap();
+        assert_eq!(builds(), 1);
+        assert!(procs.helper.is_some() && procs.forwarder.is_some());
+        assert_eq!(procs.wda_port, None);
+        let spawns = runner.spawn_lines();
+        assert_eq!(spawns[0], format!("iproxy {port}:8100 -u 00008030-0001"));
+        assert!(
+            spawns
+                .last()
+                .unwrap()
+                .starts_with("xcodebuild test-without-building -xctestrun ")
+        );
+
+        // WDA stops; the next session relaunches it from the cached build.
+        t.teardown(true, &mut procs).await;
+        up.store(false, Ordering::SeqCst);
+        t.setup("00008030-0001", port, true, &mut procs)
+            .await
+            .unwrap();
+        assert_eq!(builds(), 1);
+        assert_eq!(
+            runner
+                .spawn_lines()
+                .iter()
+                .filter(|l| l.contains("test-without-building"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_helper_terminates_a_provisioned_simulator_wda() {
+        let runner = FakeRunner::default();
+        let t = IosTransport {
+            runner: Arc::new(runner.clone()),
+            cfg: IosConfig::default(),
+            poll: Duration::from_millis(5),
+            forward_grace: Duration::from_millis(5),
+            provisioner: None,
+        };
+        let target = Target {
+            udid: "SIM-1".into(),
+            simulator: true,
+            port: 8130,
+        };
+        let mut procs = HelperProcesses {
+            helper_stop: Some(crate::wda::sim::stop_command(&target)),
+            wda_port: Some(8130),
+            ..Default::default()
+        };
+        t.teardown(false, &mut procs).await;
+        assert!(runner.lines().is_empty() && procs.wda_port.is_some());
+        t.teardown(true, &mut procs).await;
+        assert_eq!(
+            runner.lines(),
+            ["xcrun simctl terminate SIM-1 com.facebook.WebDriverAgentRunner.xctrunner"]
+        );
+        assert!(procs.wda_port.is_none() && procs.helper_stop.is_none());
     }
 }

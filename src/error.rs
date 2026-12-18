@@ -44,6 +44,27 @@ pub mod code {
     pub const DEVICE_BUSY: &str = "device_busy";
     /// The lease state directory could not be used.
     pub const LEASE_ERROR: &str = "lease_error";
+
+    // WebDriverAgent provisioning (`[ios.wda]`, see `crate::wda`). All transport.
+    /// Provisioning is enabled but a required setting / env var is missing.
+    pub const WDA_NOT_CONFIGURED: &str = "wda_not_configured";
+    /// `xcodebuild build-for-testing` failed for an unrecognised reason.
+    pub const WDA_BUILD_FAILED: &str = "wda_build_failed";
+    /// Installing / signing WDA on the device failed for an unrecognised reason.
+    pub const WDA_INSTALL_FAILED: &str = "wda_install_failed";
+    /// No usable code signing certificate / account for the team.
+    pub const SIGNING_IDENTITY_MISSING: &str = "signing_identity_missing";
+    /// codesign could not use the key: the keychain is locked.
+    pub const KEYCHAIN_LOCKED: &str = "keychain_locked";
+    pub const PROFILE_EXPIRED: &str = "profile_expired";
+    /// No provisioning profile matches the bundle id / device.
+    pub const PROFILE_MISSING: &str = "profile_missing";
+    /// The device does not trust the developer certificate yet.
+    pub const DEVELOPER_CERT_NOT_TRUSTED: &str = "developer_cert_not_trusted";
+    /// iOS 17+ needs a RemoteXPC tunnel (go-ios agent) that is not running.
+    pub const TUNNEL_MISSING: &str = "tunnel_missing";
+    /// The device was locked while XCTest tried to launch WDA.
+    pub const DEVICE_LOCKED: &str = "device_locked";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]

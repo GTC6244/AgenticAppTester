@@ -1,0 +1,3 @@
+/tmp/wda/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app/Frameworks/WebDriverAgentLib.framework: errSecInternalComponent
+Command CodeSign failed with a nonzero exit code
+** TEST BUILD FAILED **

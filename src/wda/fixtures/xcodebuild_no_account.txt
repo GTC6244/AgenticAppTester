@@ -1,0 +1,5 @@
+/src/WebDriverAgent/WebDriverAgent.xcodeproj: error: No Account for Team "YP466PFWAG". Add a new account in Accounts settings or verify that your accounts have valid credentials. (in target 'WebDriverAgentLib' from project 'WebDriverAgent')
+/src/WebDriverAgent/WebDriverAgent.xcodeproj: error: No signing certificate "iOS Development" found: No "iOS Development" signing certificate matching team ID "YP466PFWAG" with a private key was found. (in target 'WebDriverAgentLib' from project 'WebDriverAgent')
+/src/WebDriverAgent/WebDriverAgent.xcodeproj: error: No Account for Team "YP466PFWAG". Add a new account in Accounts settings or verify that your accounts have valid credentials. (in target 'WebDriverAgentRunner' from project 'WebDriverAgent')
+/src/WebDriverAgent/WebDriverAgent.xcodeproj: error: No profiles for 'com.yp466pfwag.aat.WebDriverAgentRunner.xctrunner' were found: Xcode couldn't find any iOS App Development provisioning profiles matching 'com.yp466pfwag.aat.WebDriverAgentRunner.xctrunner'. (in target 'WebDriverAgentRunner' from project 'WebDriverAgent')
+** TEST BUILD FAILED **

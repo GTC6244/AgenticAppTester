@@ -75,7 +75,8 @@ claude mcp add app-tester -- /path/to/agentic-app-tester --config ~/.config/agen
 
 ### iOS: WebDriverAgent
 
-Building and signing WDA is manual and out of scope for this tool.
+`start_session` can build, sign, install and launch WDA for you: see
+[WebDriverAgent provisioning](#webdriveragent-provisioning). Without `[ios.wda]` it is manual:
 
 1. Clone [WebDriverAgent](https://github.com/appium/WebDriverAgent) (v16.x), open `WebDriverAgent.xcodeproj`, set
    your team and a unique bundle id for `WebDriverAgentRunner`, then build for testing:
@@ -127,6 +128,112 @@ On Android, `unlock_device` uses adb with a short delay between steps, because t
 `dumpsys window` (to check lock state) → `input keyevent KEYCODE_WAKEUP` → `wm dismiss-keyguard` →
 `input text <pin>` → `input keyevent KEYCODE_ENTER` → `dumpsys window` (to verify).
 
+## WebDriverAgent provisioning
+
+With `[ios.wda] provisioner = "xcodebuild"` or `"go_ios"`, `start_session` builds, signs, installs and launches
+WebDriverAgent (WDA) when the forwarded `/status` does not answer. It then waits up to `launch_timeout_secs` for WDA
+to come up. WDA runs as a child of the server and is recorded in the device lease, so if the server crashes, the next
+server stops it. The child's last 200 output lines are kept, and an error includes the tail. Without `[ios.wda]`
+(the default), the behaviour is unchanged: `ios.wda_launch_command` or a WDA you started yourself.
+
+WDA itself comes from the [appium/WebDriverAgent](https://github.com/appium/WebDriverAgent) releases (pinned:
+v16.15.3). The source is downloaded once into the cache and checked against a pinned SHA-256, unless you point
+`project_dir` at a checkout of your own.
+
+| Backend | How | Needs |
+|---|---|---|
+| `xcodebuild` (macOS) | `xcodebuild build-for-testing` once, then `xcodebuild test-without-building -xctestrun … -destination id=<UDID>` | Xcode signed in to your Apple account (Xcode > Settings > Accounts), `team_id`, `bundle_id` |
+| `go_ios` (macOS, Linux, Windows) | `ios ui install wda` (signs with your P12 and profile), then `ios runwda` | [go-ios](https://github.com/danielpaulus/go-ios) ≥ 1.3, `bundle_id`, `p12_path`, `mobileprovision_path`, and the tunnel agent on iOS 17+ |
+
+```toml
+[ios.wda]
+provisioner = "xcodebuild"            # "none" (default), "xcodebuild" or "go_ios"
+team_id = "A1B2C3D4E5"                # your team ID: the OU of the certificate (see below)
+bundle_id = "com.yourname.WebDriverAgentRunner"   # unique to you; the runner app is <bundle_id>.xctrunner
+allow_provisioning_updates = false    # true: xcodebuild may create profiles and register the device
+# code_sign_identity = "Apple Development"
+# version = "v16.15.3"                # WDA release to download
+# source_sha256 = "…"                 # default: pinned hash for the pinned version; "" skips the check
+# project_dir = "/path/WebDriverAgent"  # use your own checkout instead of downloading
+# cache_dir = "/path"                 # default: ~/Library/Caches/agentic-app-tester/wda ($XDG_CACHE_HOME, ~/.cache)
+# build_timeout_secs = 1800
+# launch_timeout_secs = 180
+# keychain_path = "/path/ci.keychain-db"   # unlocked before each build (CI)
+# keychain_password_env = "AAT_KEYCHAIN_PASSWORD"
+# go_ios = "ios"
+# p12_path = "/path/dev.p12"          # go_ios only
+# p12_password_env = "AAT_WDA_P12_PASSWORD"
+# mobileprovision_path = "/path/wda.mobileprovision"
+# wda_path = "/path/WebDriverAgentRunner-Runner.zip"   # go_ios: WDA build to sign (default: go-ios downloads one)
+# sim_prebuilt_zip = "/path/WebDriverAgentRunner-Build-Sim-arm64.zip"
+```
+
+**Builds are cached.** The `xcodebuild` backend builds once per (WDA version, team ID, bundle ID, Xcode version)
+and device, under `<cache_dir>/derived/`. Later sessions only run `test-without-building`, so they don't rebuild.
+After upgrading Xcode or changing the team or bundle ID, it builds again. The `go_ios` backend installs WDA only
+when `ios apps` does not list `<bundle_id>.xctrunner`. To force a rebuild, delete the cache directory.
+
+**Simulators** are detected through `xcrun simctl list devices` and need no signing settings. With
+`sim_prebuilt_zip` (the `WebDriverAgentRunner-Build-Sim-<arch>.zip` release asset), WDA is installed with
+`simctl install` and launched with `simctl launch --console`. Otherwise it is built with `CODE_SIGNING_ALLOWED=NO`.
+WDA listens directly on the session's host port (no forwarder), so several simulators can run side by side.
+`end_session { stop_helper: true }` terminates it.
+
+**Secrets come from environment variables only**: the P12 password (`$AAT_WDA_P12_PASSWORD`, passed to go-ios
+as `P12_PASSWORD` in its environment) and the keychain password (`$AAT_KEYCHAIN_PASSWORD`, passed to
+`security unlock-keychain` on stdin). Neither is ever in a command line, a log or an error. The config only names
+the variables.
+
+### Provisioning errors
+
+Every failure is a `transport` error with a hint. Known causes get their own `code`:
+
+| `code` | Cause | Fix |
+|---|---|---|
+| `signing_identity_missing` | No Apple account for the team in Xcode, or no valid Apple Development certificate with its private key | Sign in under Xcode > Settings > Accounts; check `team_id`; `security find-identity -v -p codesigning` |
+| `keychain_locked` | codesign hit `errSecInternalComponent` | Unlock the keychain (see CI below) |
+| `profile_missing` | No profile covers `<bundle_id>.xctrunner` and this device | `allow_provisioning_updates = true`, or install a profile by hand |
+| `profile_expired` | The profile expired (7 days on a free account) | Rebuild with `allow_provisioning_updates = true`, or download a new profile, then delete the cache |
+| `developer_cert_not_trusted` | The iPhone does not trust your developer certificate yet | On the device: Settings > General > VPN & Device Management > your certificate > Trust |
+| `tunnel_missing` | iOS 17+ with `go_ios`, and the go-ios tunnel agent has no tunnel for the device | Run the command from the hint, `sudo ios tunnel start --udid=<UDID>`, in another terminal. The server never runs `sudo`. |
+| `device_locked` | The phone was locked when XCTest launched WDA | Unlock it (by hand, or `bt-kbd key space` + passcode) and call `start_session` again |
+| `wda_not_configured` | A required setting or environment variable is missing | See the message |
+| `wda_build_failed` / `wda_install_failed` / `helper_start_failed` | Something else | The message includes the `error:` lines and the last output lines |
+
+### Setting up signing
+
+- **Paid vs free accounts.** A paid Apple Developer Program membership gets one-year profiles, and Xcode
+  renews them for you. A free ("Personal Team") account works, but its profiles expire after **7 days**,
+  and a free team can only create a few App IDs per week. Expect `profile_expired` every week. With
+  `allow_provisioning_updates = true`, delete the cache directory and Xcode creates a new profile on the next
+  build.
+- **Team ID.** Use the team's ID: the `OU` of your certificate, shown by
+  `security find-certificate -c "Apple Development" -p | openssl x509 -noout -subject`. The ID in parentheses in
+  the certificate's name ("Apple Development: Jane Doe (X1Y2Z3)") is your personal ID, which is not the same as
+  the team ID when you belong to an organisation's team.
+- **Bundle ID.** It must be unique to you (`com.facebook.WebDriverAgentRunner` belongs to someone else), for
+  example `com.<yourname>.WebDriverAgentRunner`. The installed runner app is `<bundle_id>.xctrunner`. A
+  wildcard profile covers it, or Xcode creates an explicit App ID with `allow_provisioning_updates`.
+- **Trusting the developer certificate.** The first time an app signed by you runs on a phone, iOS refuses
+  to launch it (`developer_cert_not_trusted`). Open Settings > General > VPN & Device Management, tap your
+  developer app certificate and choose **Trust**. Developer Mode must be on as well (Settings > Privacy &
+  Security > Developer Mode).
+- **Installing a `.mobileprovision` by hand** (when you can't use `allow_provisioning_updates`): download it
+  from the Apple Developer portal, then either double-click it, or copy it into
+  `~/Library/Developer/Xcode/UserData/Provisioning Profiles/` (Xcode 16 and later) or
+  `~/Library/MobileDevice/Provisioning Profiles/` (older Xcode). For `go_ios`, set `mobileprovision_path` to the
+  file and `p12_path` to the matching certificate exported as `.p12` (Keychain Access > Export).
+- **CI keychains.** On a CI machine codesign can hang on a keychain password prompt or fail with
+  `errSecInternalComponent`. Import the certificate into a dedicated keychain, set `keychain_path` to it, and
+  export its password in `$AAT_KEYCHAIN_PASSWORD`. Before each build the server runs
+  `security unlock-keychain <keychain_path>` with the password on stdin. Once, when you create the keychain,
+  also run `security set-key-partition-list -S apple-tool:,apple: -s -k "$AAT_KEYCHAIN_PASSWORD" <keychain>` and
+  `security list-keychains -d user -s <keychain> login.keychain-db`, so codesign can use the key without a
+  prompt.
+- **iOS 17+.** `xcodebuild` reaches the device through CoreDevice and needs no extra tunnel. go-ios needs its
+  tunnel agent running (`sudo ios tunnel start`), and the server only checks for it with `ios tunnel ls`.
+  Port forwarding to WDA works through usbmux either way (`iproxy` or `ios forward`).
+
 ## Configuration
 
 The config file is TOML. It is read from `--config <path>`, then `$AAT_CONFIG`, then
@@ -154,6 +261,9 @@ bt_kbd = "bt-kbd"
 bt_kbd_timeout_secs = 10
 unlock_step_delay_ms = 500
 wake = "key_space"               # or "wda_unlock"
+
+[ios.wda]
+provisioner = "none"             # or "xcodebuild" / "go_ios", see WebDriverAgent provisioning
 
 [lease]
 # state_dir = "/path"            # default: see "Concurrent agents" below
@@ -223,7 +333,8 @@ Button label="Log in" id=login_button [40,600 1000x120] {clickable}
   - `kind: "transport"` means the plumbing broke: the forward dropped, the helper crashed or is not installed,
     WDA is unsigned or unreachable, adb/iproxy/bt-kbd is missing, or the keyboard is not connected
     (`helper_unreachable`, `helper_start_failed`, `session_lost`, `command_failed`, `keyboard_not_connected`,
-    …). Recover with `end_session` then `start_session`. Do not blame the app.
+    and the [provisioning codes](#provisioning-errors) such as `developer_cert_not_trusted`, `tunnel_missing`
+    or `device_locked`, …). Recover with `end_session` then `start_session`. Do not blame the app.
   - `kind: "app"` means the device answered, but the request failed against the app: `no_such_element`,
     `stale_element`, `app_crashed`, `unlock_failed` (wrong PIN?), `invalid_argument`, `no_session`. Re-read
     the UI, relaunch the app, or fix the arguments.

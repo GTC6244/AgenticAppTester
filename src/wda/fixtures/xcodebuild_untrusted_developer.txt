@@ -1,0 +1,8 @@
+2026-12-17 22:40:11.204 xcodebuild[51234:9301122] [MT] IDETestOperationsObserverDebug: 3.021 elapsed -- Testing started completed.
+Testing failed:
+	WebDriverAgentRunner-Runner.app encountered an error (Failed to install or launch the test runner. If you believe this error represents a bug, please attach the result bundle at /tmp/wda/Logs/Test/Test-WebDriverAgentRunner.xcresult. (Underlying Error: The request to open "com.example.WebDriverAgentRunner.xctrunner" failed. (Underlying Error: The operation couldn’t be completed. Unable to launch com.example.WebDriverAgentRunner.xctrunner because it has an invalid code signature, inadequate entitlements or its profile has not been explicitly trusted by the user. User Info: {
+    DVTErrorCreationDateKey = "2026-12-17 03:40:11 +0000";
+    FBSOpenApplicationRequestID = 0x1c4e;
+}. (Underlying Error: The operation couldn’t be completed. (FBSOpenApplicationErrorDomain error 3.)))))
+
+** TEST EXECUTE FAILED **

@@ -1,0 +1,2 @@
+/src/WebDriverAgent/WebDriverAgent.xcodeproj: error: Provisioning profile "iOS Team Provisioning Profile: com.example.WebDriverAgentRunner.xctrunner" expired on Dec 10, 2026. (in target 'WebDriverAgentRunner' from project 'WebDriverAgent')
+** TEST BUILD FAILED **

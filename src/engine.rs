@@ -25,6 +25,7 @@ use crate::uitree;
 use crate::unlock::adb::AdbPinUnlocker;
 use crate::unlock::esp32::Esp32PinUnlocker;
 use crate::unlock::{Pin, PinUnlocker};
+use crate::wda::WdaProvisioner;
 
 pub struct Session {
     pub device: String,
@@ -50,6 +51,8 @@ pub struct Engine {
     /// Helper processes per device; outlive sessions (helper lifecycle is
     /// separate from the AUT/session lifecycle).
     helpers: Mutex<HashMap<String, HelperProcesses>>,
+    /// WebDriverAgent provisioner (`[ios.wda]`), if enabled.
+    wda: Option<Arc<dyn WdaProvisioner>>,
     pub poll: Duration,
     pub forward_grace: Duration,
     /// Delay before re-fetching a near-empty UI tree (semantics bridge warm-up).
@@ -82,6 +85,7 @@ impl Engine {
             leases,
             device_leases: Mutex::new(HashMap::new()),
             client: Mutex::new(None),
+            wda: crate::wda::from_config(&cfg.ios.wda, runner.clone()),
             cfg,
             runner,
             sessions: Mutex::new(HashMap::new()),
@@ -480,7 +484,9 @@ impl Engine {
                     // No forwarder (simulator / WDA already on the host): WDA
                     // can only be reached on its own port, which is busy by
                     // definition, so don't let the allocator probe past it.
-                    let preferred = preferred.or_else(|| {
+                    // A provisioned simulator WDA keeps listening on the
+                    // host port it was launched with.
+                    let preferred = preferred.or(procs.wda_port).or_else(|| {
                         self.cfg
                             .ios
                             .forward_command
@@ -555,6 +561,7 @@ impl Engine {
             cfg: self.cfg.ios.clone(),
             poll: self.poll,
             forward_grace: self.forward_grace,
+            provisioner: self.wda.clone(),
         }
     }
 
@@ -601,7 +608,7 @@ impl Engine {
                 self.android_ports.release(&s.device);
             }
             Platform::Ios => {
-                self.ios_transport().teardown(stop_helper, &mut procs);
+                self.ios_transport().teardown(stop_helper, &mut procs).await;
                 self.ios_ports.release(&s.device);
             }
         }

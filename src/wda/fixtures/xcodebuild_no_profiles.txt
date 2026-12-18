@@ -1,0 +1,2 @@
+/src/WebDriverAgent/WebDriverAgent.xcodeproj: error: No profiles for 'com.yp466pfwag.aat.fixture.WebDriverAgentRunner.xctrunner' were found: Xcode couldn't find any iOS App Development provisioning profiles matching 'com.yp466pfwag.aat.fixture.WebDriverAgentRunner.xctrunner'. Automatic signing is disabled and unable to generate a profile. To enable automatic signing, pass -allowProvisioningUpdates to xcodebuild. (in target 'WebDriverAgentRunner' from project 'WebDriverAgent')
+** TEST BUILD FAILED **
