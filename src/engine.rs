@@ -462,6 +462,8 @@ impl Engine {
             key_delay: self.unlock_delay(self.cfg.ios.unlock_key_delay_ms),
             verify_timeout: self
                 .unlock_delay(self.cfg.ios.unlock_verify_timeout_secs.saturating_mul(1000)),
+            wake_key: self.cfg.ios.unlock_wake_key.clone(),
+            prompt_key: self.cfg.ios.unlock_prompt_key.clone(),
             wake: self.cfg.ios.wake,
             wda,
         }

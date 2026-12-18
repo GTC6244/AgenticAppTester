@@ -366,9 +366,10 @@ impl IosTransport {
             u.guard.reset();
             return Ok(());
         }
+        let note = u.unlocker.back_to_lock_screen().await;
         fail(format!(
-            "the phone is {} {:?} after typing the passcode (wrong PIN, or a keystroke was lost); \
-             no further automatic attempts",
+            "the phone is {} {:?} after typing the passcode (wrong PIN, a lost keystroke, or a \
+             lock-screen app such as Camera took the keys); {note}; no further automatic attempts",
             if state == Some(true) {
                 "still locked"
             } else {
@@ -826,7 +827,7 @@ mod tests {
                     }
                 } else if c.args.last().map(String::as_str) == Some("backspace") {
                     f.pop();
-                } else if c.args.last().map(String::as_str) == Some("space") {
+                } else if c.args.last().map(String::as_str) == Some("a") {
                     // Ignored by a numeric passcode field.
                 }
                 return Ok(Output::ok("connected\n"));
@@ -881,6 +882,8 @@ mod tests {
             settle_delay: Duration::ZERO,
             key_delay: Duration::ZERO,
             verify_timeout: Duration::ZERO,
+            wake_key: "esc".into(),
+            prompt_key: "a".into(),
             wake: crate::config::IosWake::KeySpace,
             wda: None,
         });
@@ -939,6 +942,8 @@ mod tests {
         let e = setup(&t, port).await.unwrap_err();
         assert_eq!(e.code, code::DEVICE_LOCKED);
         assert!(e.message.contains("still locked"), "{}", e.message);
+        assert!(e.message.contains("Cmd+H"), "{}", e.message);
+        assert_eq!(runner.lines().last().unwrap(), "bt-kbd shortcut home");
         assert_eq!(typed(), 1);
         assert_eq!(guard().record().unwrap().failures, 1);
         // The failure is persisted: a new session / process does not retry.
@@ -970,8 +975,7 @@ mod tests {
             .into_iter()
             .filter(|l| l.starts_with("bt-kbd"))
             .collect();
-        let mut want = vec!["bt-kbd status", "bt-kbd key space", "bt-kbd key space"];
-        want.extend(["bt-kbd key backspace"; 8]);
+        let mut want = vec!["bt-kbd status", "bt-kbd key esc", "bt-kbd key a"];
         want.extend(["bt-kbd --timeout 10 type -"; 6]);
         assert_eq!(&kbd[kbd.len() - want.len()..], want);
     }

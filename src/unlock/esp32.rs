@@ -6,23 +6,37 @@
 //!
 //! ```text
 //! bt-kbd [--port P] status                 -> "connected" | "advertising"
-//! bt-kbd [--port P] key space              wake the screen
+//! bt-kbd [--port P] key esc                wake the screen (ios.unlock_wake_key)
 //!   (settle_delay)
-//! bt-kbd [--port P] key space              bring up the passcode entry
+//! bt-kbd [--port P] key a                  bring up the passcode entry (ios.unlock_prompt_key)
 //!   (settle_delay)
-//! bt-kbd [--port P] key backspace          x (PIN length + 2): clear a partial entry
+//! bt-kbd [--port P] key backspace          alphanumeric passcodes only: drop the prompt key
 //! bt-kbd [--port P] --timeout T type -     once per character, stdin = that character,
 //!   (key_delay between characters)        so no keystroke is dropped
 //! bt-kbd [--port P] key enter              only when the passcode does not submit itself
+//! bt-kbd [--port P] shortcut home          only if the phone is still locked afterwards
 //! ```
+//!
+//! Which keys are safe on the lock screen was learned on a real iPhone SE
+//! (iOS 26): a key on the dark screen wakes it, and a digit on the awake lock
+//! screen brings up the passcode entry without being entered (typing the PIN
+//! straight after a wake left 5 of 6 dots). Space pressed on the awake lock
+//! screen, followed by backspaces, opened the lock-screen Camera instead.
+//! So the sequence sends no space, arrow, Tab, Return or backspace before
+//! the passcode entry is up: Escape wakes (it only dismisses), and a letter
+//! brings up the entry; a numeric passcode field ignores letters, so nothing
+//! has to be cleared. Only these keys are accepted for wake / prompt.
 //!
 //! A 4- or 6-digit numeric passcode submits itself on the last digit, so no
 //! Return is pressed (once the phone is unlocked a Return would go to the
 //! foreground app). Alphanumeric passcodes (`alphanumeric = true`) and
 //! numeric codes of any other length need Return.
 //!
+//! If the phone is still locked afterwards (wrong PIN, lost keystroke, or a
+//! lock-screen app such as Camera opened), Cmd+H returns to the lock screen.
+//!
 //! With `ios.wake = "wda_unlock"` WebDriverAgent's `/wda/unlock` wakes the
-//! screen and brings up the passcode entry instead of the two space keys.
+//! screen and brings up the passcode entry instead of the two keys.
 //!
 //! Lock state and locking go through WebDriverAgent (`/wda/locked`,
 //! `/wda/lock`); before WDA runs, the caller checks with devicectl.
@@ -39,8 +53,10 @@ use crate::error::{Result, ToolError, code, redact};
 use crate::helper::HelperClient;
 use crate::runner::{Cmd, CommandRunner};
 
-/// Backspaces sent beyond the PIN length when clearing a partial entry.
-const EXTRA_BACKSPACES: usize = 2;
+/// Default `ios.unlock_wake_key`.
+pub const DEFAULT_WAKE_KEY: &str = "esc";
+/// Default `ios.unlock_prompt_key`.
+pub const DEFAULT_PROMPT_KEY: &str = "a";
 /// Pause between lock-state checks while verifying an unlock.
 pub const VERIFY_POLL: Duration = Duration::from_millis(500);
 
@@ -59,6 +75,10 @@ pub struct Esp32PinUnlocker {
     pub key_delay: Duration,
     /// How long to keep checking the lock state after typing.
     pub verify_timeout: Duration,
+    /// Key that wakes the screen (see [`lock_screen_safe`]).
+    pub wake_key: String,
+    /// Key that brings up the passcode entry; empty = none.
+    pub prompt_key: String,
     pub wake: IosWake,
     /// WebDriverAgent, for lock state. `None` if no session is running.
     pub wda: Option<HelperClient>,
@@ -68,6 +88,17 @@ pub struct Esp32PinUnlocker {
 /// 6-digit numeric codes, which iOS submits on the last digit.
 pub fn needs_return(pin: &Pin, alphanumeric: bool) -> bool {
     alphanumeric || !(pin.is_numeric() && matches!(pin.expose().len(), 4 | 6))
+}
+
+/// Keys allowed before the passcode entry is up: Escape, a letter or a
+/// digit. Space, arrows, Tab, Return and backspace can trigger lock-screen
+/// actions (space + backspace opened Camera on a real iPhone).
+pub fn lock_screen_safe(key: &str) -> bool {
+    key == "esc"
+        || (key.len() == 1
+            && key
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
 }
 
 impl Esp32PinUnlocker {
@@ -132,13 +163,23 @@ impl Esp32PinUnlocker {
         }
 
         if wake {
-            self.key("space").await?;
-            Self::sleep(self.settle_delay).await;
-            self.key("space").await?;
+            for k in [&self.wake_key, &self.prompt_key] {
+                if !k.is_empty() && !lock_screen_safe(k) {
+                    return Err(ToolError::invalid(format!(
+                        "ios.unlock_wake_key / unlock_prompt_key `{k}` is not safe on the lock screen"
+                    ))
+                    .with_hint("Use \"esc\", a lowercase letter or a digit (space, arrows, Tab, Return and backspace can open lock-screen Camera)."));
+                }
+            }
+            self.key(&self.wake_key).await?;
+            if !self.prompt_key.is_empty() {
+                Self::sleep(self.settle_delay).await;
+                self.key(&self.prompt_key).await?;
+            }
         }
         Self::sleep(self.settle_delay).await;
-
-        for _ in 0..pin.expose().len() + EXTRA_BACKSPACES {
+        // An alphanumeric passcode field takes the prompt key as a character.
+        if wake && self.alphanumeric && !self.prompt_key.is_empty() {
             self.key("backspace").await?;
             Self::sleep(self.key_delay).await;
         }
@@ -179,6 +220,19 @@ impl Esp32PinUnlocker {
     /// `devicectl` (`IosTransport::unlock_for_launch`), and check again after.
     pub async fn unlock_reported_locked(&self, pin: &Pin) -> Result<()> {
         self.type_passcode(pin, true).await
+    }
+
+    /// After an unlock that left the phone locked: Cmd+H, which leaves a
+    /// lock-screen app such as Camera and returns to the lock screen. Best
+    /// effort; returns a note for the error message.
+    pub async fn back_to_lock_screen(&self) -> String {
+        match self
+            .bt_kbd(self.cmd(&["shortcut", "home"]), None)
+            .await
+        {
+            Ok(_) => "pressed Cmd+H to return to the lock screen (in case Camera or another lock-screen app opened)".into(),
+            Err(e) => format!("Cmd+H to return to the lock screen failed: {}", e.message),
+        }
     }
 
     /// Polls `/wda/locked` until it reports unlocked or `verify_timeout`
@@ -239,7 +293,8 @@ impl PinUnlocker for Esp32PinUnlocker {
         self.type_passcode(pin, !woke_by_wda).await?;
 
         if self.locked_after().await? {
-            return Err(ToolError::app(code::UNLOCK_FAILED, "device is still locked after typing the passcode")
+            let note = self.back_to_lock_screen().await;
+            return Err(ToolError::app(code::UNLOCK_FAILED, format!("device is still locked after typing the passcode; {note}"))
                 .with_hint("The passcode may be wrong (set alphanumeric=true for alphanumeric passcodes), or the lock screen was not ready. Take a screenshot before retrying."));
         }
         Ok(UnlockOutcome {
@@ -279,18 +334,22 @@ mod tests {
             settle_delay: Duration::ZERO,
             key_delay: Duration::ZERO,
             verify_timeout: Duration::ZERO,
+            wake_key: DEFAULT_WAKE_KEY.into(),
+            prompt_key: DEFAULT_PROMPT_KEY.into(),
             wake: IosWake::KeySpace,
             wda,
         }
     }
 
-    /// The keyboard commands of one unlock, with `P` for the port prefix.
-    fn keyboard(port: &str, pin_len: usize, enter: bool) -> Vec<String> {
+    /// The keyboard commands of one unlock, with `port` as the port prefix.
+    fn keyboard(port: &str, pin_len: usize, alphanumeric: bool) -> Vec<String> {
         let b = |rest: &str| format!("/usr/local/bin/bt-kbd {port}{rest}");
-        let mut v = vec![b("status"), b("key space"), b("key space")];
-        v.extend((0..pin_len + 2).map(|_| b("key backspace")));
+        let mut v = vec![b("status"), b("key esc"), b("key a")];
+        if alphanumeric {
+            v.push(b("key backspace"));
+        }
         v.extend((0..pin_len).map(|_| b("--timeout 10 type -")));
-        if enter {
+        if alphanumeric {
             v.push(b("key enter"));
         }
         v
@@ -361,7 +420,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn wakes_settles_clears_then_types_each_digit_with_a_pause() {
+    async fn wakes_settles_prompts_then_types_each_digit_with_a_pause() {
         let start = tokio::time::Instant::now();
         let log = Arc::new(std::sync::Mutex::new(Vec::<(u128, String)>::new()));
         let l = log.clone();
@@ -385,19 +444,68 @@ mod tests {
             .await
             .unwrap();
         // Typing is done after the last step delay.
-        assert_eq!(start.elapsed().as_millis(), 5600 + 300);
+        assert_eq!(start.elapsed().as_millis(), 4000 + 300);
 
         let mut want: Vec<(u128, String)> = vec![
             (0, "status".into()),
-            (0, "space".into()),    // wake
-            (1500, "space".into()), // passcode entry
+            (0, "esc".into()),  // wake
+            (1500, "a".into()), // passcode entry (ignored by a numeric field)
         ];
-        // 8 backspaces from 3000 ms, 200 ms apart.
-        want.extend((0..8).map(|i| (3000 + 200 * i, "backspace".into())));
-        // Then one keystroke per digit, 200 ms apart; no Return for 6 digits.
-        want.extend((0..6).map(|i| (4600 + 200 * i, "type".into())));
+        // Then one keystroke per digit, 200 ms apart; no Return for 6 digits,
+        // and nothing that could open a lock-screen app.
+        want.extend((0..6).map(|i| (3000 + 200 * i, "type".into())));
         assert_eq!(*log.lock().unwrap(), want);
         assert_eq!(typed(&r), ["1", "2", "3", "4", "5", "6"]);
+    }
+
+    #[tokio::test]
+    async fn still_locked_presses_cmd_h_to_leave_lock_screen_apps() {
+        let r = board("connected");
+        let wda = wda_locked_sequence(&[true, true]).await;
+        let e = unlocker(&r, Some(HelperClient::new(wda.uri())), false)
+            .unlock(&Pin::new("123456").unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code::UNLOCK_FAILED);
+        assert!(e.message.contains("Cmd+H"), "{}", e.message);
+        let lines = r.lines();
+        assert_eq!(
+            lines.last().unwrap(),
+            "/usr/local/bin/bt-kbd --port /dev/cu.usbserial-0001 shortcut home"
+        );
+        // Nothing that can open Camera from the lock screen.
+        for bad in [
+            "space",
+            "backspace",
+            "up",
+            "down",
+            "left",
+            "right",
+            "tab",
+            "enter",
+        ] {
+            assert!(
+                !lines.iter().any(|l| l.ends_with(&format!("key {bad}"))),
+                "{bad}: {lines:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unsafe_wake_or_prompt_keys_are_refused_before_typing() {
+        assert!(lock_screen_safe("esc") && lock_screen_safe("a") && lock_screen_safe("0"));
+        for bad in ["space", "backspace", "left", "enter", "tab", "f1", "A"] {
+            assert!(!lock_screen_safe(bad), "{bad}");
+        }
+        let r = board("connected");
+        let mut u = unlocker(&r, None, false);
+        u.prompt_key = "space".into();
+        let e = u
+            .unlock_reported_locked(&Pin::new("1234").unwrap())
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("not safe"), "{}", e.message);
+        assert_eq!(r.lines().len(), 1, "only status: {:?}", r.lines());
     }
 
     #[test]
@@ -425,7 +533,7 @@ mod tests {
         u.wake = IosWake::WdaUnlock;
         u.unlock(&Pin::new("1234").unwrap()).await.unwrap();
         let mut want = keyboard("--port /dev/cu.usbserial-0001 ", 4, false);
-        want.retain(|l| !l.ends_with("key space"));
+        want.retain(|l| !l.ends_with("key esc") && !l.ends_with("key a"));
         assert_eq!(r.lines(), want);
     }
 

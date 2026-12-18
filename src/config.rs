@@ -196,7 +196,8 @@ impl LeaseConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IosWake {
-    /// `bt-kbd key space` (default).
+    /// The ESP32 keyboard: `ios.unlock_wake_key` then `ios.unlock_prompt_key`
+    /// (default). The name is kept for existing configs.
     #[default]
     KeySpace,
     /// WebDriverAgent `POST /wda/unlock` (falls back to key space on error).
@@ -237,6 +238,13 @@ pub struct IosConfig {
     /// passcode on that device again (unless the phone is seen unlocked
     /// first). 0 = until then. Kept in `<lease.state_dir>/unlock/`.
     pub unlock_failure_cooldown_mins: u64,
+    /// `bt-kbd key` that wakes the screen: "esc" (default), a lowercase
+    /// letter or a digit. Space, arrows, Tab, Return and backspace are
+    /// refused: they can open lock-screen apps such as Camera.
+    pub unlock_wake_key: String,
+    /// `bt-kbd key` that brings up the passcode entry after waking (same
+    /// rules; default "a", which a numeric passcode field ignores). "" = none.
+    pub unlock_prompt_key: String,
     pub wake: IosWake,
     /// Automatic WebDriverAgent build / signing / launch (`[ios.wda]`).
     pub wda: WdaConfig,
@@ -261,6 +269,8 @@ impl Default for IosConfig {
             unlock_key_delay_ms: 200,
             unlock_verify_timeout_secs: 5,
             unlock_failure_cooldown_mins: 60,
+            unlock_wake_key: crate::unlock::esp32::DEFAULT_WAKE_KEY.into(),
+            unlock_prompt_key: crate::unlock::esp32::DEFAULT_PROMPT_KEY.into(),
             wake: IosWake::KeySpace,
             wda: WdaConfig::default(),
         }

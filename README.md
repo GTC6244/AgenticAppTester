@@ -184,22 +184,27 @@ already work, and this project does not modify them.
 
 ```text
 bt-kbd [--port P] status                   # must be "connected"
-bt-kbd [--port P] key space                # wake (or WDA /wda/unlock if ios.wake = "wda_unlock")
+bt-kbd [--port P] key esc                  # wake (ios.unlock_wake_key; or WDA /wda/unlock if ios.wake = "wda_unlock")
                                            #   wait ios.unlock_settle_ms (1500)
-bt-kbd [--port P] key space                # bring up the passcode entry (skipped with wda_unlock)
+bt-kbd [--port P] key a                    # bring up the passcode entry (ios.unlock_prompt_key)
                                            #   wait ios.unlock_settle_ms
-bt-kbd [--port P] key backspace            # PIN length + 2 times: clear a partial entry
+bt-kbd [--port P] key backspace            # alphanumeric passcodes only: drop the prompt key
 bt-kbd [--port P] --timeout T type -       # once per character, that character on stdin,
                                            #   ios.unlock_key_delay_ms (200) apart
 bt-kbd [--port P] key enter                # only if the passcode does not submit itself
+bt-kbd [--port P] shortcut home            # only if the phone is still locked afterwards (Cmd+H)
 ```
+
+On a real iPhone, typing the PIN straight after the wake key lost the first digit (5 of 6 dots), and pressing
+space on the awake lock screen followed by backspaces opened the lock-screen Camera. So before the passcode entry
+is up the server only sends Escape, a lowercase letter or a digit (other wake / prompt keys are refused), and a
+numeric passcode field simply ignores the letter. If the phone is still locked afterwards, Cmd+H returns to the
+lock screen from Camera or any other lock-screen app.
 
 A 4- or 6-digit numeric passcode submits itself on the last digit, so no Return is pressed (after the unlock it
 would go to the foreground app). Alphanumeric passcodes (`alphanumeric = true`) and numeric codes of other lengths
-get Return; set `alphanumeric = true` for a custom numeric code of 4 or 6 digits too. Typing one key at a time,
-after the lock screen has settled, keeps iOS from dropping the first digit while the screen wakes. After typing,
-the server waits `ios.unlock_step_delay_ms`, then checks the lock state for up to
-`ios.unlock_verify_timeout_secs` (5).
+get Return; set `alphanumeric = true` for a custom numeric code of 4 or 6 digits too. After typing, the server
+waits `ios.unlock_step_delay_ms`, then checks the lock state for up to `ios.unlock_verify_timeout_secs` (5).
 
 The PIN goes over stdin, never in argv. Lock state is read from WDA `/wda/locked` before and after unlocking.
 So on iOS `unlock_device` needs a session (`start_session` works on a locked phone). Without one it refuses with
@@ -435,6 +440,8 @@ unlock_settle_ms = 1500           # after the wake key and after bringing up the
 unlock_key_delay_ms = 200         # between passcode keystrokes
 unlock_verify_timeout_secs = 5    # how long to wait for the phone to report unlocked
 unlock_failure_cooldown_mins = 60 # a failed automatic unlock blocks retries this long (0 = until unlocked)
+unlock_wake_key = "esc"           # wakes the screen: "esc", a lowercase letter or a digit
+unlock_prompt_key = "a"           # brings up the passcode entry (same rules; "" = none)
 wake = "key_space"               # or "wda_unlock"
 
 [ios.wda]
