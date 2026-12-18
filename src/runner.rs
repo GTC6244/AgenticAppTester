@@ -274,6 +274,22 @@ impl CommandRunner for SystemRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Input on stdin (a passcode, a keychain password) must be read from
+        // stdin. Some tools (`security unlock-keychain`) read /dev/tty
+        // instead whenever there is a controlling terminal, and would block
+        // on a prompt there. A new session has none.
+        #[cfg(unix)]
+        if cmd.stdin.is_some() {
+            // SAFETY: setsid is async-signal-safe and touches no memory.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = command.spawn().map_err(|e| spawn_error(cmd, e))?;
         if let (Some(input), Some(mut pipe)) = (&cmd.stdin, child.stdin.take()) {
             pipe.write_all(input.as_bytes())
@@ -521,6 +537,22 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Commands given stdin run without a controlling terminal, so tools
+    /// that prefer /dev/tty (`security unlock-keychain`) read stdin instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_commands_have_no_controlling_terminal() {
+        let r = SystemRunner::default();
+        let script = "read line; if (exec 3</dev/tty) 2>/dev/null; then echo tty; else echo no-tty; fi; \
+                      echo \"got $line\"";
+        let out = r
+            .run(&Cmd::new("sh", ["-c", script]).stdin("secret\n").sensitive())
+            .await
+            .unwrap();
+        let lines: Vec<&str> = out.stdout.lines().map(str::trim).collect();
+        assert_eq!(lines, ["no-tty", "got secret"], "{}", out.stdout);
+    }
 
     #[test]
     fn sensitive_commands_are_redacted_in_debug() {
