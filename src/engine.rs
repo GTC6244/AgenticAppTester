@@ -1366,7 +1366,7 @@ impl Engine {
         if ids.is_empty()
             && relaxable
             && let Some(nodes) = &nodes
-            && let Some((suggestion, hint)) = relaxed_hint(nodes, by, value, m)
+            && let Some((suggestion, hint)) = relaxed_hint(nodes, s.platform, by, value, m)
         {
             v["hint"] = json!(hint);
             v["suggestion"] = suggestion;
@@ -1805,9 +1805,22 @@ fn rect_key(r: &Rect) -> [i64; 4] {
 
 /// When `by`/`value` under `m` found nothing: the least relaxed match mode
 /// that finds something in `nodes`, as `(suggestion, hint)`.
-fn relaxed_hint(nodes: &[Node], by: Locator, value: &str, m: TextMatch) -> Option<(Value, String)> {
+///
+/// Mirrors the driver locators, so the suggested retry finds the same nodes:
+/// on Android `accessibility_id` is content-desc only (the local
+/// `get_ui_tree` filter also accepts the resource-id).
+fn relaxed_hint(
+    nodes: &[Node],
+    platform: Platform,
+    by: Locator,
+    value: &str,
+    m: TextMatch,
+) -> Option<(Value, String)> {
     m.relaxations().into_iter().find_map(|r| {
-        let hits = uitree::find(nodes, by, value, r);
+        let mut hits = uitree::find(nodes, by, value, r);
+        if platform == Platform::Android && by == Locator::AccessibilityId {
+            hits.retain(|n| n.label.as_deref().is_some_and(|l| r.matches(l, value)));
+        }
         let first = hits.first()?;
         let examples: Vec<&str> = hits.iter().filter_map(|n| n.display()).take(3).collect();
         let mode = serde_json::to_value(r.mode).unwrap_or_default();
@@ -2990,6 +3003,38 @@ mod tests {
         e.end_session(None, false).await.unwrap();
     }
 
+    #[test]
+    fn android_accessibility_id_hints_ignore_resource_ids() {
+        let xml = r#"<hierarchy>
+  <android.view.View text="" content-desc="" resource-id="messages_tab" clickable="true" bounds="[0,0][10,10]" />
+  <android.view.View text="" content-desc="Inbox&#10;Tab 1 of 2" clickable="true" bounds="[0,10][10,20]" />
+</hierarchy>"#;
+        let nodes = uitree::parse_all(xml).unwrap();
+        let m = TextMatch::EXACT;
+        // The UiA2 helper's accessibility id is content-desc only: a match on
+        // the resource-id would suggest a retry that still finds nothing.
+        assert!(
+            relaxed_hint(
+                &nodes,
+                Platform::Android,
+                Locator::AccessibilityId,
+                "messages",
+                m
+            )
+            .is_none()
+        );
+        let (sug, hint) = relaxed_hint(
+            &nodes,
+            Platform::Android,
+            Locator::AccessibilityId,
+            "Inbox",
+            m,
+        )
+        .unwrap();
+        assert_eq!(sug["match"], "prefix", "{sug}");
+        assert!(hint.contains("match: prefix"), "{hint}");
+    }
+
     /// Scripted unlocker: `locked` is the state `is_locked` reports; each
     /// `unlock` call is counted and returns `outcome`.
     struct FakeUnlocker {
@@ -3215,6 +3260,44 @@ mod tests {
             .unwrap();
         assert_eq!(none["suggestion"]["ignore_case"], true, "{none}");
         assert!(none["hint"].as_str().unwrap().contains("ignore_case: true"));
+
+        // ignore_case runs on the page source (full Unicode folding) and the
+        // helper is asked for the exact matched label.
+        Mock::given(method("POST"))
+            .and(path("/session/S/elements"))
+            .and(wiremock::matchers::body_string_contains(
+                r#"//*[@content-desc='Messages\nTab 2 of 4']"#,
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"value": [{"ELEMENT": "m1"}]})),
+            )
+            .mount(&server)
+            .await;
+        let ci = e
+            .find_elements(
+                None,
+                Locator::AccessibilityId,
+                "MESSAGES",
+                TextMatch::new(MatchMode::Prefix, true),
+                false,
+                20,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ci["count"], 1, "{ci}");
+        // Nothing matches: no helper round-trip with an empty selector.
+        let ci = e
+            .find_elements(
+                None,
+                Locator::Text,
+                "ΑΘΗΝΑ",
+                TextMatch::new(MatchMode::Contains, true),
+                false,
+                20,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ci["count"], 0, "{ci}");
 
         // Match modes only apply to text / accessibility_id.
         let err = e

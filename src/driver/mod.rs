@@ -156,26 +156,11 @@ impl TextMatch {
     }
 }
 
-/// Upper-case letters folded by case-insensitive matching on Android (XPath
-/// 1.0 `translate`): ASCII and Latin-1. iOS predicates fold all of Unicode.
-fn fold_pairs() -> impl Iterator<Item = (char, char)> {
-    ('A'..='Z')
-        .chain('\u{C0}'..='\u{D6}')
-        .chain('\u{D8}'..='\u{DE}')
-        .map(|c| (c, char::from_u32(c as u32 + 32).unwrap_or(c)))
-}
-
-/// Lower-cases `s` the way [`xpath_fold`] does.
+/// Case folding for `ignore_case`: full Unicode lower-casing, like the `[c]`
+/// predicates on iOS. On Android, where XPath 1.0 has no case folding, the
+/// comparison runs on the page source (see `android::folded_selector`).
 pub fn fold_case(s: &str) -> String {
-    s.chars()
-        .map(|c| fold_pairs().find(|(u, _)| *u == c).map_or(c, |(_, l)| l))
-        .collect()
-}
-
-/// `translate(<expr>, 'ABC…', 'abc…')`: XPath 1.0 has no `lower-case`.
-pub fn xpath_fold(expr: &str) -> String {
-    let (upper, lower): (String, String) = fold_pairs().unzip();
-    format!("translate({expr}, '{upper}', '{lower}')")
+    s.to_lowercase()
 }
 
 fn flutter_only(by: Locator) -> ToolError {
@@ -406,6 +391,10 @@ mod tests {
         assert!(TextMatch::new(MatchMode::Contains, false).matches(flutter, "Tab 2"));
         assert!(TextMatch::new(MatchMode::Exact, true).matches("ÉCOLE", "école"));
         assert_eq!(fold_case("ÀB×Þz"), "àb×þz");
+        // Beyond Latin-1: Greek, Cyrillic, Latin Extended.
+        assert!(TextMatch::new(MatchMode::Exact, true).matches("ΑΘΗΝΑ", "αθηνα"));
+        assert!(TextMatch::new(MatchMode::Prefix, true).matches("ПРИВЕТ мир", "привет"));
+        assert!(TextMatch::new(MatchMode::Contains, true).matches("ŁÓDŹ", "łódź"));
         let r = TextMatch::EXACT.relaxations();
         assert_eq!(r.len(), 5);
         assert_eq!(r[0], TextMatch::new(MatchMode::Exact, true));
@@ -419,14 +408,6 @@ mod tests {
             TextMatch::new(MatchMode::Prefix, true).describe(),
             "starts with (ignoring case)"
         );
-    }
-
-    #[test]
-    fn xpath_fold_tables_line_up() {
-        let f = xpath_fold("@text");
-        let parts: Vec<&str> = f.split('\'').collect();
-        assert_eq!(parts[1].chars().count(), parts[3].chars().count());
-        assert!(parts[1].starts_with("ABC") && parts[3].starts_with("abc"));
     }
 
     #[test]

@@ -723,8 +723,9 @@ The native tree comes from Flutter's semantics tree and works on every build:
 - **Multi-line labels:** Flutter joins a widget's semantics into one label, e.g. a tab is
   `"Messages\nTab 2 of 4"`. An exact search for `Messages` finds nothing (the result's `hint` says so); use
   `find_elements { by: "text", value: "Messages", match: "prefix" }`. `match: "contains"` and
-  `ignore_case: true` work the same way (XPath `starts-with` / `contains` on Android, where case folding covers
-  ASCII and Latin-1; `BEGINSWITH` / `CONTAINS` / `[c]` predicates on iOS).
+  `ignore_case: true` work the same way on both platforms, with full Unicode case folding (XPath `starts-with` /
+  `contains` on Android, where `ignore_case` is matched on the page source and the matching nodes are then selected
+  by their exact labels; `BEGINSWITH` / `CONTAINS` / `[c]` predicates on iOS).
 - `ValueKey`/`Key` values are **not** exposed to native accessibility. To make a keyed widget findable in a
   release build, wrap it in `Semantics(identifier: …)` or give it a `semanticsLabel`/`Tooltip`.
 - **Limits:** widgets without semantics are invisible to this path, for example `CustomPaint`, canvases, games,

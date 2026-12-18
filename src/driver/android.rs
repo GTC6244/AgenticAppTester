@@ -7,11 +7,12 @@ use serde_json::{Value, json};
 
 use super::{
     DeviceDriver, Locator, MatchMode, Platform, Rect, Target, TextMatch, W3cSession, as_string,
-    down, fold_case, move_to, pause, touch_actions, up, xpath_fold, xpath_literal,
+    down, move_to, pause, touch_actions, up, xpath_literal,
 };
 use crate::error::{Result, ToolError, code};
 use crate::helper::HelperClient;
 use crate::transport::adb::Adb;
+use crate::uitree;
 
 pub struct AndroidUiA2Driver {
     s: W3cSession,
@@ -29,18 +30,50 @@ impl AndroidUiA2Driver {
     }
 }
 
-/// XPath condition comparing `attr` (e.g. `@text`) with `value` under `m`.
+/// XPath condition comparing `attr` (e.g. `@text`) with `value` under
+/// `m.mode`, case-sensitively (`ignore_case` goes through
+/// [`folded_selector`]). `value` is always an XPath string literal, so
+/// quotes, backslashes and regex metacharacters are matched literally.
 fn xpath_cond(attr: &str, value: &str, m: TextMatch) -> String {
-    let (lhs, lit) = if m.ignore_case {
-        (xpath_fold(attr), xpath_literal(&fold_case(value)))
-    } else {
-        (attr.to_string(), xpath_literal(value))
-    };
+    let (lhs, lit) = (attr, xpath_literal(value));
     match m.mode {
         MatchMode::Exact => format!("{lhs}={lit}"),
         MatchMode::Prefix => format!("starts-with({lhs}, {lit})"),
         MatchMode::Contains => format!("contains({lhs}, {lit})"),
     }
+}
+
+/// `ignore_case` for `text` / `accessibility_id` on Android. XPath 1.0 can
+/// only fold case with `translate` tables (ASCII / Latin-1 in practice), so
+/// the page source is matched here with full Unicode folding (as on iOS) and
+/// the matching nodes are selected by their exact attribute values, each an
+/// XPath literal. `None`: nothing matches.
+pub fn folded_selector(
+    xml: &str,
+    by: Locator,
+    value: &str,
+    m: TextMatch,
+) -> Result<Option<String>> {
+    let mut conds = std::collections::BTreeSet::new();
+    for n in uitree::parse_all(xml)? {
+        if matches!(by, Locator::Text)
+            && let Some(t) = &n.text
+            && m.matches(t, value)
+        {
+            conds.insert(format!("@text={}", xpath_literal(t)));
+        }
+        if let Some(l) = &n.label
+            && m.matches(l, value)
+        {
+            conds.insert(format!("@content-desc={}", xpath_literal(l)));
+        }
+    }
+    Ok((!conds.is_empty()).then(|| {
+        format!(
+            "//*[{}]",
+            conds.into_iter().collect::<Vec<_>>().join(" or ")
+        )
+    }))
 }
 
 /// Maps a locator to UiA2's `(strategy, selector)`.
@@ -49,6 +82,11 @@ fn xpath_cond(attr: &str, value: &str, m: TextMatch) -> String {
 /// content-desc of generic `android.view.View` semantics nodes. `m` (match
 /// mode, case) applies to `text` and `accessibility_id`.
 pub fn uia2_locator(by: Locator, value: &str, m: TextMatch) -> Result<(&'static str, String)> {
+    if m.ignore_case && matches!(by, Locator::Text | Locator::AccessibilityId) {
+        return Err(ToolError::invalid(
+            "ignore_case is matched on the page source (folded_selector), not in a selector",
+        ));
+    }
     Ok(match by {
         Locator::AccessibilityId if !m.is_exact() => (
             "xpath",
@@ -212,6 +250,16 @@ impl DeviceDriver for AndroidUiA2Driver {
     }
 
     async fn find_elements(&self, by: Locator, value: &str, m: TextMatch) -> Result<Vec<String>> {
+        if m.ignore_case && matches!(by, Locator::Text | Locator::AccessibilityId) {
+            let xml = self.source().await?;
+            let Some(selector) = folded_selector(&xml, by, value, m)? else {
+                return Ok(Vec::new());
+            };
+            return self
+                .s
+                .find(json!({"strategy": "xpath", "selector": selector, "context": ""}))
+                .await;
+        }
         let (strategy, selector) = uia2_locator(by, value, m)?;
         self.s
             .find(json!({"strategy": strategy, "selector": selector, "context": ""}))
@@ -611,6 +659,47 @@ mod tests {
     }
 
     #[test]
+    fn ignore_case_folds_all_of_unicode_on_the_page_source() {
+        let xml = r#"<hierarchy>
+  <android.widget.TextView text="ΑΘΗΝΑ" content-desc="" bounds="[0,0][10,10]" />
+  <android.view.View text="" content-desc="ПРИВЕТ&#10;Tab 1 of 2" bounds="[0,10][10,20]" />
+  <android.view.View text="" content-desc="it's &quot;Q&quot;" bounds="[0,20][10,30]" />
+  <android.view.View text="Other" content-desc="" resource-id="αθηνα" bounds="[0,30][10,40]" />
+</hierarchy>"#;
+        let exact_ci = TextMatch::new(MatchMode::Exact, true);
+        assert_eq!(
+            folded_selector(xml, Locator::Text, "αθηνα", exact_ci).unwrap(),
+            Some("//*[@text='ΑΘΗΝΑ']".into())
+        );
+        // accessibility_id: content-desc only (not text, not resource-id).
+        assert_eq!(
+            folded_selector(xml, Locator::AccessibilityId, "αθηνα", exact_ci).unwrap(),
+            None
+        );
+        assert_eq!(
+            folded_selector(
+                xml,
+                Locator::AccessibilityId,
+                "привет",
+                TextMatch::new(MatchMode::Prefix, true)
+            )
+            .unwrap(),
+            Some("//*[@content-desc='ПРИВЕТ\nTab 1 of 2']".into())
+        );
+        // Quotes in the matched value are an XPath literal (concat).
+        assert_eq!(
+            folded_selector(
+                xml,
+                Locator::Text,
+                "IT'S",
+                TextMatch::new(MatchMode::Prefix, true)
+            )
+            .unwrap(),
+            Some(r#"//*[@content-desc=concat('it', "'", 's "Q"')]"#.into())
+        );
+    }
+
+    #[test]
     fn relaxed_text_matching_uses_xpath() {
         // Flutter joins multi-line labels into content-desc: "Messages\nTab 2 of 4".
         let prefix = TextMatch::new(MatchMode::Prefix, false);
@@ -631,17 +720,25 @@ mod tests {
             .unwrap(),
             ("xpath", "//*[contains(@content-desc, 'Tab 2')]".into())
         );
-        let (s, sel) = uia2_locator(
-            Locator::AccessibilityId,
-            "MESSAGES",
-            TextMatch::new(MatchMode::Exact, true),
-        )
-        .unwrap();
-        assert_eq!(s, "xpath");
+        // ignore_case never goes into a selector: it is matched on the source.
         assert!(
-            sel.starts_with("//*[translate(@content-desc, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-                && sel.ends_with(")='messages']"),
-            "{sel}"
+            uia2_locator(
+                Locator::AccessibilityId,
+                "MESSAGES",
+                TextMatch::new(MatchMode::Exact, true),
+            )
+            .is_err()
+        );
+        // Quotes, backslashes and regex metacharacters stay literal.
+        assert_eq!(
+            uia2_locator(
+                Locator::Text,
+                r#"it's "a\b" .*[x]"#,
+                TextMatch::new(MatchMode::Contains, false)
+            )
+            .unwrap()
+            .1,
+            r#"//*[contains(@text, concat('it', "'", 's "a\b" .*[x]')) or contains(@content-desc, concat('it', "'", 's "a\b" .*[x]'))]"#
         );
         // Exact, case-sensitive stays on the fast native strategy.
         assert_eq!(
