@@ -323,10 +323,12 @@ ci/fetch-pinned.sh android target/e2e-deps
 AAT_E2E_ANDROID_SERIAL=emulator-5554 ci/android-e2e.sh
 ```
 
-`ci/android-e2e.sh` sets `AAT_E2E=1` and the APK paths, and by default `AAT_E2E_PIN_ROUNDTRIP=1`: it sets PIN
-`1234` with `locksettings set-pin`, locks, checks that a wrong PIN gives `unlock_failed`, unlocks, and clears
-the PIN. **Only use that on a device without a lock-screen PIN.** On a phone that has one, pass
-`AAT_E2E_PIN_ROUNDTRIP=0` and optionally `AAT_E2E_DEVICE_PIN=<its PIN>` to lock and unlock with it instead.
+`ci/android-e2e.sh` waits up to `AAT_E2E_BOOT_TIMEOUT_SECS` (300) for boot, sets `AAT_E2E=1` and the APK
+paths, and for `emulator-*` serials defaults to `AAT_E2E_PIN_ROUNDTRIP=1`: it sets PIN `1234` with
+`locksettings set-pin`, locks, checks that a wrong PIN gives `unlock_failed`, unlocks, clears the PIN and
+restores `lock_screen_lock_after_timeout`. Other serials default to `0`. **Only opt in on a device without a
+lock-screen PIN.** On a phone that has one, pass `AAT_E2E_DEVICE_PIN=<its PIN>` to lock and unlock with it
+instead.
 Some OEM builds (e.g. MIUI) refuse `adb install` until "Install via USB" is enabled.
 
 iOS (macOS with Xcode; creates and boots a simulator named `aat-e2e`):
