@@ -294,11 +294,13 @@ fn run(c: &mut McpClient, serial: &str, artifacts: &Path) {
     c.wait_tree(&["\"Accessibility\"", "\"Animation\""], UI_TIMEOUT);
 
     step(c, "long_press");
-    let app = c.find_one("text", "App", UI_TIMEOUT);
+    // On the action-bar title: a long press on a list item opens it.
+    let title = c.find_one("text", "API Demos", UI_TIMEOUT);
     c.ok(
         "long_press",
-        json!({"element_id": app["id"], "duration_ms": 600}),
+        json!({"element_id": title["id"], "duration_ms": 600}),
     );
+    c.wait_tree(&["\"Accessibility\"", "\"Animation\""], UI_TIMEOUT);
 
     step(c, "tap by coordinates");
     let content = c.find_one("text", "Content", UI_TIMEOUT);
