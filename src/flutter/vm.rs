@@ -66,7 +66,16 @@ fn lock(p: &Pending) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<R
 impl VmService {
     /// Connects to `ws://127.0.0.1:<port>/<token>/ws`.
     pub async fn connect(url: &str, timeout: Duration) -> Result<Self> {
+        // The path's first segment is the auth token: keep it out of errors.
+        let token = url
+            .strip_prefix("ws://")
+            .and_then(|r| r.split('/').nth(1))
+            .filter(|t| !t.is_empty() && *t != "ws");
         let unreachable = |m: String| {
+            let m = match token {
+                Some(t) => m.replace(t, "<token>"),
+                None => m,
+            };
             ToolError::transport(code::VM_SERVICE_UNREACHABLE, m)
                 .with_hint("Check the VM service forward; relaunch the app to get a fresh URI.")
         };

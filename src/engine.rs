@@ -1813,6 +1813,8 @@ mod tests {
                 .any(|l| l.contains("logcat -d -v threadtime --pid 4242"))
         );
         assert!(e.leases.port_holder(vm_port).is_some(), "VM port is leased");
+        // The VM service auth token is a secret: never reported back.
+        assert!(!v.to_string().contains("Xy_9-AbC"), "{v}");
 
         // Widget tree, scaled by the density (320 dpi = 2x).
         let t = e
@@ -1848,6 +1850,7 @@ mod tests {
         let a = e.get_active_app(None).await.unwrap();
         assert_eq!(a["package"], "dev.aat.sample");
         assert_eq!(a["flutter"]["available"], true);
+        assert!(!a.to_string().contains("Xy_9-AbC"), "{a}");
 
         // Hot restart / app kill drops the VM service; get_active_app notices
         // and reconnects (fresh forward on the same leased port).

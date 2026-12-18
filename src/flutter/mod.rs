@@ -1252,7 +1252,7 @@ pub(crate) mod tests {
         let back = f
             .attach(
                 None,
-                &format!("ws://127.0.0.1:{port}/x=/ws"),
+                &format!("ws://127.0.0.1:{port}/s3cr3t=/ws"),
                 String::new(),
                 Forward::Adb {
                     serial: "emu".into(),
@@ -1264,12 +1264,15 @@ pub(crate) mod tests {
             .err()
             .unwrap();
         assert_eq!(back.host_port(), Some(8300));
+        let s = f.status().await;
         assert!(
-            f.status().await["capabilities"]["reason"]
+            s["capabilities"]["reason"]
                 .as_str()
                 .unwrap()
                 .contains("could not use it")
         );
+        // The token in the URL never reaches the reported reason.
+        assert!(!s.to_string().contains("s3cr3t"), "{s}");
     }
 
     #[test]

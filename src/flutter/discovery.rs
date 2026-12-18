@@ -8,12 +8,23 @@
 //! log or the device syslog on iOS.
 
 /// A VM service endpoint as printed by the engine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VmUri {
     /// Port on the device (or the host, for an iOS simulator).
     pub port: u16,
     /// Auth path segment, e.g. `G0yycAhJba0=` (may be empty on old engines).
+    /// A secret: anyone with it can run code in the app, so it is never
+    /// logged or reported (see the `Debug` impl).
     pub token: String,
+}
+
+impl std::fmt::Debug for VmUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmUri")
+            .field("port", &self.port)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl VmUri {
@@ -166,6 +177,15 @@ Dec 17 21:56:25.953 Runner(Flutter)[812] <Notice>: flutter: The Dart VM service 
         let u = parse_line("The Dart VM service is listening on http://[::1]:4444/a=/").unwrap();
         assert_eq!(u.port, 4444);
         assert!(parse_line("The Dart VM service is listening on nonsense").is_none());
+    }
+
+    #[test]
+    fn debug_output_redacts_the_token() {
+        let u =
+            parse_line("The Dart VM service is listening on http://127.0.0.1:1/s3cr3t=/").unwrap();
+        let d = format!("{u:?}");
+        assert!(!d.contains("s3cr3t"), "{d}");
+        assert!(d.contains("redacted"), "{d}");
     }
 
     #[test]
