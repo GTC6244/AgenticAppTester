@@ -87,15 +87,23 @@ fn parse_ios_sdk(json: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// "27.2.1" -> [27, 2, 1] (non-numeric parts count as 0).
-fn version_key(v: &str) -> Vec<u32> {
-    v.split('.')
-        .map(|p| p.trim().parse().unwrap_or(0))
-        .collect()
+/// The leading digits of a version component: "2" -> 2, "0 beta" / "0b1"
+/// -> 0, "beta" -> None.
+fn component(p: &str) -> Option<u32> {
+    let p = p.trim();
+    let end = p.find(|c: char| !c.is_ascii_digit()).unwrap_or(p.len());
+    p[..end].parse().ok()
 }
 
+/// "27.2.1" -> [27, 2, 1] (non-numeric parts count as 0).
+fn version_key(v: &str) -> Vec<u32> {
+    v.split('.').map(|p| component(p).unwrap_or(0)).collect()
+}
+
+/// The major version ("27.0 beta 2" -> 27); `None` if it has no leading
+/// number, so an unparseable version never blocks a launch.
 fn major(v: &str) -> Option<u32> {
-    v.split('.').next()?.trim().parse().ok()
+    component(v.split('.').next()?)
 }
 
 /// Whether an Xcode with the iOS `sdk` can run XCTest on iOS `device_os`
@@ -198,6 +206,34 @@ pub(crate) mod tests {
         assert_eq!(supports("26.2", "26"), Some(true));
         assert_eq!(supports("", "27.0"), None);
         assert!(version_key("26.10") > version_key("26.9"));
+    }
+
+    /// Beta-style suffixes, whitespace and garbage: a leading number is
+    /// enough, anything else is unknown (never a false `false`).
+    #[test]
+    fn version_strings_are_parsed_leniently() {
+        assert_eq!(supports("27.0", "27.0 beta 2"), Some(true));
+        assert_eq!(supports("26.2", "27 beta"), Some(false));
+        assert_eq!(supports("27.0b1", " 27.1 "), Some(true));
+        assert_eq!(supports("26.2", "beta"), None);
+        assert_eq!(supports("26.2", ""), None);
+        assert_eq!(supports("x", "27.0"), None);
+        assert_eq!(version_key("26.4 beta"), [26, 4]);
+        assert_eq!(version_key("26.x"), [26, 0]);
+        // Several iphoneos entries (e.g. a beta SDK side by side): the
+        // newest wins, numerically; platformVersion when sdkVersion is
+        // missing; other platforms are ignored.
+        let sdks = r#"[
+            {"platform":"iphoneos","sdkVersion":"26.9"},
+            {"platform":"iphoneos","platformVersion":"26.10"},
+            {"platform":"iphonesimulator","sdkVersion":"27.0"},
+            {"platform":"macosx","sdkVersion":"27.0"}
+        ]"#;
+        assert_eq!(parse_ios_sdk(sdks).as_deref(), Some("26.10"));
+        assert_eq!(
+            parse_ios_sdk(r#"[{"platform":"iphonesimulator","sdkVersion":"27.0"}]"#),
+            None
+        );
     }
 
     #[test]

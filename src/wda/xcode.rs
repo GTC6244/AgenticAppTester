@@ -658,23 +658,77 @@ pub(crate) mod tests {
         assert!(b.contains("-allowProvisioningUpdates -allowProvisioningDeviceRegistration"));
     }
 
-    /// A fake Mac whose devicectl reports `os` for `00008030-0001`.
-    fn mac_with_device(os: &'static str) -> FakeRunner {
+    /// devicectl's JSON with one device.
+    fn devicectl_json(udid: &str, os: &str) -> String {
+        format!(
+            r#"{{"result":{{"devices":[{{"identifier":"ID-1","deviceProperties":{{"osVersionNumber":"{os}"}},"hardwareProperties":{{"udid":"{udid}"}}}}]}}}}"#
+        )
+    }
+
+    /// A fake Mac: devicectl writes `devices` (fails when `None`), and
+    /// `xcodebuild -showsdks -json` prints `sdks` (fails when `None`).
+    fn fake_mac(devices: Option<String>, sdks: Option<&'static str>) -> FakeRunner {
         FakeRunner::new(move |c| {
             if c.program == "xcrun" && c.args.first().map(String::as_str) == Some("devicectl") {
-                let json = format!(
-                    r#"{{"result":{{"devices":[{{"identifier":"ID-1","deviceProperties":{{"osVersionNumber":"{os}"}},"hardwareProperties":{{"udid":"00008030-0001"}}}}]}}}}"#
-                );
-                std::fs::write(c.args.last().unwrap(), json).unwrap();
-                return Ok(Output::ok(""));
+                return Ok(match &devices {
+                    Some(json) => {
+                        std::fs::write(c.args.last().unwrap(), json).unwrap();
+                        Output::ok("")
+                    }
+                    None => Output::fail(1, "xcrun: error: unable to find utility \"devicectl\""),
+                });
             }
             if c.args.first().map(String::as_str) == Some("-showsdks") {
-                return Ok(Output::ok(include_str!(
-                    "fixtures/xcodebuild_showsdks_26_3.json"
-                )));
+                return Ok(match sdks {
+                    Some(s) => Output::ok(s),
+                    None => Output::fail(64, "xcodebuild: error: invalid option '-json'"),
+                });
             }
             xcode_response(c, None)
         })
+    }
+
+    /// A fake Mac whose devicectl reports `os` for `00008030-0001`.
+    fn mac_with_device(os: &'static str) -> FakeRunner {
+        fake_mac(
+            Some(devicectl_json("00008030-0001", os)),
+            Some(include_str!("fixtures/xcodebuild_showsdks_26_3.json")),
+        )
+    }
+
+    /// Whenever a version is unknown the pre-check passes and the build
+    /// goes ahead (the launch decides): no false `xcode_too_old`.
+    #[tokio::test]
+    async fn unknown_versions_never_block_the_build() {
+        let sdks = Some(include_str!("fixtures/xcodebuild_showsdks_26_3.json"));
+        let ios27 = || Some(devicectl_json("00008030-0001", "27.2.1"));
+        for (why, runner) in [
+            ("devicectl unavailable", fake_mac(None, sdks)),
+            (
+                "device not listed",
+                fake_mac(Some(devicectl_json("OTHER", "27.2.1")), sdks),
+            ),
+            ("devicectl JSON garbage", fake_mac(Some("{".into()), sdks)),
+            (
+                "no OS version",
+                fake_mac(Some(devicectl_json("00008030-0001", "")), sdks),
+            ),
+            ("-showsdks failing", fake_mac(ios27(), None)),
+            (
+                "no iphoneos SDK",
+                fake_mac(
+                    ios27(),
+                    Some(r#"[{"platform":"macosx","sdkVersion":"26.2"}]"#),
+                ),
+            ),
+            ("-showsdks garbage", fake_mac(ios27(), Some("not json"))),
+        ] {
+            XcodebuildProvisioner::new(cfg(), Arc::new(runner.clone()))
+                .prepare(&device())
+                .await
+                .unwrap_or_else(|e| panic!("{why}: {e:?}"));
+            assert_eq!(builds(&runner).len(), 1, "{why}");
+        }
     }
 
     #[tokio::test]
