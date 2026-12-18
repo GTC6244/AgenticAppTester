@@ -1,4 +1,4 @@
-//! Android driver over appium-uiautomator2-server (device port 6790).
+//! Android driver over the UiA2 helper (device port 6790).
 //!
 //! UiA2 cannot launch/stop apps itself, so app lifecycle goes through adb.
 

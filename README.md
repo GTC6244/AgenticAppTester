@@ -13,7 +13,7 @@ There is no test language and no code generation. The server only exposes the fr
 agent ──MCP/stdio──▶ agentic-app-tester
                        │
                        ├─ transport   per-device host port ─▶ adb forward / iproxy ─▶ on-device helper
-                       │                Android: 127.0.0.1:82xx ─▶ device:6790  appium-uiautomator2-server
+                       │                Android: 127.0.0.1:82xx ─▶ device:6790  UiA2 helper
                        │                iOS:     127.0.0.1:81xx ─▶ device:8100  WebDriverAgent
                        ├─ helper      W3C/JSONWP HTTP client + typed error model (transport vs app)
                        ├─ driver      DeviceDriver trait: AndroidUiA2Driver, IosWdaDriver
@@ -27,7 +27,7 @@ agent ──MCP/stdio──▶ agentic-app-tester
 | Module | Path | Role |
 |---|---|---|
 | `runner` | `src/runner.rs` | `CommandRunner` trait (real: `tokio::process`; fake in tests). Commands carrying a PIN are marked sensitive and redacted. |
-| `transport` | `src/transport/` | adb wrapper, `PortAllocator` (Android 8200–8299, iOS 8100–8199; every port is leased across processes), forward setup/teardown, launching the helper when `/status` does not answer. |
+| `transport` | `src/transport/` | adb wrapper, UiA2 helper provisioning (`provision.rs`: pinned download, cache, install), `PortAllocator` (Android 8200–8299, iOS 8100–8199; every port is leased across processes), forward setup/teardown, launching the helper when `/status` does not answer. |
 | `lease` | `src/lease.rs` | Cross-process device and host-port leases (advisory file locks), holder records, stale-lease cleanup. |
 | `helper` | `src/helper.rs` | HTTP client against a base URL; returns `value` and classifies errors. |
 | `driver` | `src/driver/` | `DeviceDriver` trait and the route mapping for UiA2 and WDA. |
@@ -51,27 +51,59 @@ Register it with your MCP client, e.g. Claude Code:
 claude mcp add app-tester -- /path/to/agentic-app-tester --config ~/.config/agentic-app-tester/config.toml
 ```
 
-### Android: UiAutomator2 server
+### Android: the UiA2 helper
+
+On Android the on-device helper is the **UiA2 helper**: two APKs, `io.appium.uiautomator2.server` and its
+instrumentation package `io.appium.uiautomator2.server.test` (built by the upstream UiAutomator2 server project,
+see [Credits](#credits)).
 
 1. Install `adb` (Android platform-tools) and enable USB debugging on the device (or use an emulator).
-2. Download both APKs from the [appium-uiautomator2-server releases](https://github.com/appium/appium-uiautomator2-server/releases)
-   (v10.6.x), and install them:
-
-   ```sh
-   adb install -r -g appium-uiautomator2-server-v10.6.x.apk
-   adb install -r -g appium-uiautomator2-server-debug-androidTest.apk
-   ```
-
-   Alternatively, set `android.server_apk` and `android.test_apk` in the config, and `start_session` installs
-   them when they are missing.
-3. `start_session` forwards a host port (8200+) to device port 6790. If `/status` does not answer, it launches:
+2. That's it: `start_session` installs the helper itself. When `/status` does not answer, it checks the
+   installed helper (`dumpsys package io.appium.uiautomator2.server` → `versionName`, plus the test package)
+   and, if either package is missing or the version is not the pinned one, uninstalls **both** and installs the
+   pinned pair with `adb install -r -t`. The two APKs are signed together, so they are always replaced as a
+   pair. When the pinned version is already installed, nothing is installed. `list_devices` reports
+   `helper: {installed, test_installed, pinned, up_to_date}` for every connected Android device.
+3. It then forwards a host port (8200+) to device port 6790 and launches:
 
    ```sh
    adb shell am instrument -w -e disableAnalytics true \
      io.appium.uiautomator2.server.test/androidx.test.runner.AndroidJUnitRunner
    ```
 
-   Only one UiAutomation client can run at a time. Stop any Appium server that is using the device.
+   Only one UiAutomation client can run at a time. Stop any other test framework that is using the device.
+
+**Pinned version: 10.6.6.** The version and the SHA-256 of both APKs live in one file,
+[`src/transport/uia2_pin.env`](src/transport/uia2_pin.env). The server compiles it in, and
+`ci/fetch-pinned.sh` sources it, so they cannot drift. The APKs are downloaded once from the upstream release
+(`v<version>`) into `~/.cache/agentic-app-tester/uia2/<version>/` (`$XDG_CACHE_HOME` is honoured;
+`android.helper_cache_dir` overrides it), verified, and reused offline afterwards. A file whose hash does not
+match is refused (`helper_checksum_mismatch`) and never installed.
+
+**Bumping the pinned version:** set `UIA2_VERSION` in `src/transport/uia2_pin.env`, run
+`ci/fetch-pinned.sh uia2-hashes`, paste the two hashes it prints into the same file, then run the Android E2E
+suite. Upstream publishes no checksums, so the hashes are ours. Check that the driver's routes still work
+with the new release. To use another release without rebuilding, set `android.helper_version` together with
+`helper_server_sha256` and `helper_test_sha256` in the config.
+
+**Offline mode:** set both `android.server_apk` and `android.test_apk` to local APKs (for example from
+`ci/fetch-pinned.sh uia2 <dir>`), and nothing is downloaded. If their hashes match the pin, the version policy
+above applies. Otherwise they are treated as a custom build and installed only when the helper is missing.
+`android.helper_auto_install = false` turns installing off completely; a missing helper is then an error.
+
+**OEM install settings.** Install failures are `transport` errors (`helper_install_failed`) whose hint names
+the fix:
+
+- **Xiaomi (MIUI/HyperOS):** in Developer options, enable **Install via USB** (needs a Mi account sign-in,
+  sometimes a SIM) and **USB debugging (Security settings)**. MIUI may show an on-device confirmation for each
+  `adb install`; accept it (or tap "always allow"). A declined or unconfirmed prompt shows up as
+  `INSTALL_FAILED_USER_RESTRICTED` or `INSTALL_FAILED_ABORTED`.
+- **OPPO/realme/OnePlus (ColorOS):** disable **Permission monitoring** and enable **Install via USB**.
+  **vivo:** enable **Install via USB**.
+- **Play Protect / package verification** (`INSTALL_FAILED_VERIFICATION_*`): approve the prompt, or turn off
+  **Verify apps over USB** (`adb shell settings put global verifier_verify_adb_installs 0`).
+- **`INSTALL_FAILED_UPDATE_INCOMPATIBLE`:** a copy signed with a different key (e.g. a local build) is
+  installed and could not be removed. Uninstall both packages by hand, then retry.
 
 ### iOS: WebDriverAgent
 
@@ -137,8 +169,14 @@ The config file is TOML. It is read from `--config <path>`, then `$AAT_CONFIG`, 
 adb = "adb"
 helper_device_port = 6790
 port_range = [8200, 8299]
-# server_apk = "/path/appium-uiautomator2-server-v10.6.0.apk"
-# test_apk   = "/path/appium-uiautomator2-server-debug-androidTest.apk"
+helper_auto_install = true       # install the pinned UiA2 helper when missing/outdated
+# helper_version = "10.6.6"      # override the pin (needs both hashes below)
+# helper_server_sha256 = "…"
+# helper_test_sha256 = "…"
+# helper_cache_dir = "/path"     # default: $XDG_CACHE_HOME or ~/.cache, /agentic-app-tester/uia2
+helper_release_url = "https://github.com/appium/appium-uiautomator2-server/releases/download"
+# server_apk = "/path/uia2-server.apk"   # offline mode: local UiA2 helper APKs (both, or neither)
+# test_apk   = "/path/uia2-test.apk"
 startup_timeout_secs = 30
 unlock_step_delay_ms = 300
 
@@ -179,7 +217,7 @@ one connected device) exists.
 
 | Tool | Purpose |
 |---|---|
-| `list_devices` | Lists Android devices from adb and iOS UDIDs, each with its `lease` (`available`, `leased_by_me`, or `leased_by_other` with pid, session, client and age), plus this server's sessions. Cleans up stale leases first. |
+| `list_devices` | Lists Android devices from adb (with the installed vs pinned UiA2 helper version) and iOS UDIDs, each with its `lease` (`available`, `leased_by_me`, or `leased_by_other` with pid, session, client and age), plus this server's sessions. Cleans up stale leases first. |
 | `start_session` | `device?`, `platform?`, `model?`, `app_id?`, `port?`, `launch_helper?`. Leases the device, allocates a port, forwards, ensures the helper is up, creates a session, and optionally launches the app. Without `device`, takes the first connected device matching `platform`/`model` that no other agent holds. |
 | `end_session` | `stop_helper?` (default false). Deletes the session, removes its forward and releases the device lease. |
 | `release_device` | `udid`, `force?`. Frees a lease: your own (ends your session), a crashed server's (cleans it up), or, with `force=true`, a live but stuck server's (terminates that server process). |
@@ -208,7 +246,7 @@ Button label="Log in" id=login_button [40,600 1000x120] {clickable}
 
 ## Operational rules
 
-- **The helper and the AUT have separate lifecycles.** The helper (UiA2 server or WDA) is infrastructure, and
+- **The helper and the AUT have separate lifecycles.** The helper (the UiA2 helper or WDA) is infrastructure, and
   it outlives sessions. `end_session` keeps it running unless you pass `stop_helper=true`. Restarting or
   crashing the app under test does not require restarting the helper; use `launch_app`.
 - **Element IDs are ephemeral.** IDs from `find_elements` are only valid for the UI state they were read from.
@@ -222,8 +260,8 @@ Button label="Log in" id=login_button [40,600 1000x120] {clickable}
   `{"error": {"kind", "code", "message", "hint"}}`:
   - `kind: "transport"` means the plumbing broke: the forward dropped, the helper crashed or is not installed,
     WDA is unsigned or unreachable, adb/iproxy/bt-kbd is missing, or the keyboard is not connected
-    (`helper_unreachable`, `helper_start_failed`, `session_lost`, `command_failed`, `keyboard_not_connected`,
-    …). Recover with `end_session` then `start_session`. Do not blame the app.
+    (`helper_unreachable`, `helper_start_failed`, `helper_install_failed`, `helper_download_failed`,
+    `helper_checksum_mismatch`, `session_lost`, `command_failed`, `keyboard_not_connected`, …). Recover with `end_session` then `start_session`. Do not blame the app.
   - `kind: "app"` means the device answered, but the request failed against the app: `no_such_element`,
     `stale_element`, `app_crashed`, `unlock_failed` (wrong PIN?), `invalid_argument`, `no_session`. Re-read
     the UI, relaunch the app, or fix the arguments.
@@ -249,7 +287,7 @@ ignored, because records name processes to stop.
 - **Device leases** (`devices/<id>.lock` plus a `.json` record: pid, session id, host port, start time, MCP
   client, helper pid). `start_session` takes the lease; while another server holds it, it fails with
   `code: "device_busy"` (an `app` error) naming the holder's pid, session and client. Set
-  `lease.timeout_secs` to wait instead. `end_session` releases it. UiAutomator2 and WDA allow one session per
+  `lease.timeout_secs` to wait instead. `end_session` releases it. The UiA2 helper and WDA allow one session per
   device, so this keeps one agent from killing another's session.
 - **Port leases** (`ports/<port>.lock` plus a record). A host port is used only after its lease is held and,
   for automatic picks, after it was checked to be bindable, so no two servers ever forward the same port.
@@ -266,13 +304,13 @@ ignored, because records name processes to stop.
 ## Flutter apps
 
 Flutter draws its own pixels, so the native tree contains only Flutter's **semantics nodes**. Reads still go
-through UiAutomator2/WDA, and the app is never modified.
+through the UiA2 helper/WDA, and the app is never modified.
 
 - **Android:** nodes are mostly `android.view.View`, with the label in `content-desc` (sometimes several lines
   joined with `\n`) and an empty `text`. **iOS:** nodes are `XCUIElementTypeOther`, `Button`, `StaticText` and
   so on, each with a `label`.
 - **Turning semantics on:** Flutter only builds the semantics tree when an accessibility service is active. The
-  UiAutomator2 server registers as an accessibility (UiAutomation) service, which makes Flutter turn its
+  UiA2 helper registers as an accessibility (UiAutomation) service, which makes Flutter turn its
   semantics on. On iOS, XCUITest does the same. The first read right after launch can still be empty, so
   `get_ui_tree` re-fetches once when the tree is (nearly) empty, and adds a note if it is still empty.
 - **Stable ids:** add `Semantics(identifier: 'login_button', child: …)` (Flutter 3.19+). It shows up as
@@ -300,7 +338,9 @@ cargo fmt --check
 ```
 
 The tests cover the route mapping for both drivers, port allocation, error classification, the adb unlock
-command sequence, the `bt-kbd` invocation, transport setup and teardown, and parsing of Flutter-style trees.
+command sequence, the `bt-kbd` invocation, transport setup and teardown, UiA2 helper provisioning (install
+policy, install-failure classification, download, hash check and cache against a mock HTTP server), and
+parsing of Flutter-style trees.
 
 ### End-to-end tests
 
@@ -311,25 +351,29 @@ unless `AAT_E2E=1`, so plain `cargo test` runs none of it. Each run writes `conf
 `target/e2e-artifacts/<platform>/` (`$AAT_E2E_ARTIFACTS`), plus `logcat.txt` / `simulator.log` and
 `failure-screenshot.png` when it fails. Leases go to a temporary `AAT_STATE_DIR`.
 
-Pinned dependencies are fetched and SHA-256-checked by `ci/fetch-pinned.sh`: appium-uiautomator2-server
-v10.6.6 (both APKs), the [Appium ApiDemos](https://github.com/appium/android-apidemos) v6.0.18 debug APK as
-the Android app under test, and the prebuilt WebDriverAgent v16.15.3 simulator build. The iOS app under test is
-the simulator's built-in Settings app.
+Pinned dependencies are fetched and SHA-256-checked by `ci/fetch-pinned.sh`: the
+[ApiDemos](https://github.com/appium/android-apidemos) v6.0.18 debug APK as the Android app under test, and the prebuilt
+WebDriverAgent v16.15.3 simulator build. The iOS app under test is
+the simulator's built-in Settings app. The UiA2 helper is not fetched by the script: `start_session`
+downloads and installs the pinned release, so the E2E run exercises auto-install on a clean emulator (and
+`list_devices` must then report it `up_to_date`). Set `AAT_E2E_UIA2_SERVER_APK`/`AAT_E2E_UIA2_TEST_APK` to
+test offline mode instead.
 
-Android (emulator or a device you are happy to install the UiA2 server and ApiDemos on, unlocked):
+Android (emulator or a device you are happy to install the UiA2 helper and ApiDemos on, unlocked):
 
 ```sh
 ci/fetch-pinned.sh android target/e2e-deps
 AAT_E2E_ANDROID_SERIAL=emulator-5554 ci/android-e2e.sh
 ```
 
-`ci/android-e2e.sh` waits up to `AAT_E2E_BOOT_TIMEOUT_SECS` (300) for boot, sets `AAT_E2E=1` and the APK
-paths, and for `emulator-*` serials defaults to `AAT_E2E_PIN_ROUNDTRIP=1`: it sets PIN `1234` with
+`ci/android-e2e.sh` waits up to `AAT_E2E_BOOT_TIMEOUT_SECS` (300) for boot, sets `AAT_E2E=1` and the
+ApiDemos path, and for `emulator-*` serials defaults to `AAT_E2E_PIN_ROUNDTRIP=1`: it sets PIN `1234` with
 `locksettings set-pin`, locks, checks that a wrong PIN gives `unlock_failed`, unlocks, clears the PIN and
 restores `lock_screen_lock_after_timeout`. Other serials default to `0`. **Only opt in on a device without a
 lock-screen PIN.** On a phone that has one, pass `AAT_E2E_DEVICE_PIN=<its PIN>` to lock and unlock with it
 instead.
-Some OEM builds (e.g. MIUI) refuse `adb install` until "Install via USB" is enabled.
+Some OEM builds (e.g. MIUI) refuse `adb install` until "Install via USB" is enabled (see
+[OEM install settings](#android-the-uia2-helper)).
 
 iOS (macOS with Xcode; creates and boots a simulator named `aat-e2e`):
 
@@ -353,6 +397,20 @@ upload `target/e2e-artifacts` as a workflow artifact.
 
 Out of scope: building or signing WDA, CI with real devices, WebView/hybrid contexts, and test
 recording/codegen.
+
+## Credits
+
+This project drives, but does not include or modify, these upstream helpers:
+
+- **The UiA2 helper** is [appium-uiautomator2-server](https://github.com/appium/appium-uiautomator2-server)
+  by the Appium contributors, licensed under the
+  [Apache License 2.0](https://github.com/appium/appium-uiautomator2-server/blob/master/LICENSE). Its release
+  APKs are downloaded unmodified from that project's GitHub releases at runtime.
+- **WebDriverAgent** is [appium/WebDriverAgent](https://github.com/appium/WebDriverAgent), originally by
+  Facebook, licensed under the
+  [BSD 3-Clause License](https://github.com/appium/WebDriverAgent/blob/master/LICENSE).
+- The Android E2E suite uses the [ApiDemos](https://github.com/appium/android-apidemos) app as its app under
+  test (CI only).
 
 ## License
 

@@ -25,6 +25,12 @@ pub mod code {
     pub const HELPER_UNREACHABLE: &str = "helper_unreachable";
     pub const HELPER_START_FAILED: &str = "helper_start_failed";
     pub const HELPER_PROTOCOL: &str = "helper_protocol_error";
+    /// Installing the UiA2 helper APKs failed (`INSTALL_FAILED_*`, OEM block).
+    pub const HELPER_INSTALL_FAILED: &str = "helper_install_failed";
+    /// Downloading the pinned UiA2 helper release failed.
+    pub const HELPER_DOWNLOAD_FAILED: &str = "helper_download_failed";
+    /// A downloaded UiA2 helper APK did not match its pinned SHA-256.
+    pub const HELPER_CHECKSUM_MISMATCH: &str = "helper_checksum_mismatch";
     pub const SESSION_LOST: &str = "session_lost";
     pub const UNSUPPORTED_ROUTE: &str = "unsupported_route";
     pub const COMMAND_FAILED: &str = "command_failed";
@@ -95,8 +101,8 @@ pub type Result<T, E = ToolError> = std::result::Result<T, E>;
 pub const STALE_HINT: &str =
     "Element IDs are ephemeral. Call get_ui_tree or find_elements again and use the fresh ID.";
 
-/// Classifies a W3C WebDriver error (`value.error`) returned by UiAutomator2
-/// server or WebDriverAgent.
+/// Classifies a W3C WebDriver error (`value.error`) returned by the UiA2
+/// helper or WebDriverAgent.
 pub fn classify_w3c(error: &str, message: &str) -> ToolError {
     let msg = if message.is_empty() {
         error.to_string()

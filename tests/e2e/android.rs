@@ -1,11 +1,13 @@
-//! Android E2E: UiAutomator2 server on an emulator (CI) or a real device,
-//! with the Appium ApiDemos app as the app under test.
+//! Android E2E: the UiA2 helper on an emulator (CI) or a real device, with
+//! the ApiDemos app (`io.appium.android.apis`) as the app under test.
 //!
 //! Environment:
 //! - `AAT_E2E=1` (required), `AAT_E2E_PLATFORM=android` (the default)
 //! - `AAT_E2E_ANDROID_SERIAL`: device serial (default: the only `adb` device)
-//! - `AAT_E2E_UIA2_SERVER_APK`, `AAT_E2E_UIA2_TEST_APK`: UiA2 server APKs,
-//!   passed as `android.server_apk`/`test_apk` (installed when missing)
+//! - `AAT_E2E_UIA2_SERVER_APK`, `AAT_E2E_UIA2_TEST_APK`: local UiA2 helper
+//!   APKs, passed as `android.server_apk`/`test_apk` (offline mode). Unset
+//!   (the CI default), `start_session` downloads and installs the pinned
+//!   release itself, so a clean emulator exercises auto-install.
 //! - `AAT_E2E_AUT_APK`: ApiDemos APK, installed before the run if set
 //! - `AAT_E2E_PIN_ROUNDTRIP=1`: set PIN 1234, lock, unlock (wrong PIN, then
 //!   right), clear the PIN. Only for a device without a lock-screen PIN
@@ -228,6 +230,10 @@ fn run(c: &mut McpClient, serial: &str, artifacts: &Path) {
         .unwrap_or_else(|| panic!("{serial} not in list_devices: {devices}"))
         .clone();
     assert_eq!(me["lease"]["state"], "available", "{me}");
+    let pinned = me["helper"]["pinned"]
+        .as_str()
+        .expect("helper.pinned")
+        .to_string();
 
     step(c, "start_session");
     let s = c.ok(
@@ -250,6 +256,16 @@ fn run(c: &mut McpClient, serial: &str, artifacts: &Path) {
         devices["sessions"].to_string().contains(serial),
         "{devices}"
     );
+    // start_session left the pinned UiA2 helper installed.
+    let helper = devices["android"]
+        .as_array()
+        .and_then(|a| a.iter().find(|d| d["id"] == serial))
+        .map(|d| d["helper"].clone())
+        .unwrap_or_default();
+    if env("AAT_E2E_UIA2_SERVER_APK").is_none() {
+        assert_eq!(helper["installed"], pinned.as_str(), "{helper}");
+        assert_eq!(helper["up_to_date"], true, "{helper}");
+    }
 
     step(c, "get_ui_tree");
     let t = c.wait_tree(

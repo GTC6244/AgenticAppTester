@@ -25,13 +25,29 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct AndroidConfig {
     pub adb: String,
-    /// Port the UiAutomator2 server listens on, on the device.
+    /// Port the UiA2 helper listens on, on the device.
     pub helper_device_port: u16,
     /// Inclusive host port range for forwards.
     pub port_range: [u16; 2],
-    /// Optional APKs, installed automatically when the helper is missing.
+    /// Offline mode: local UiA2 helper APKs (server and test). When both are
+    /// set they are installed instead of downloading the pinned release.
     pub server_apk: Option<PathBuf>,
     pub test_apk: Option<PathBuf>,
+    /// Install (and download) the UiA2 helper when it is missing or not the
+    /// pinned version. `false`: never install; a missing helper is an error.
+    pub helper_auto_install: bool,
+    /// Overrides the pinned UiA2 helper version (e.g. `"10.6.6"`). Needs
+    /// `helper_server_sha256` and `helper_test_sha256` for that release.
+    pub helper_version: Option<String>,
+    pub helper_server_sha256: Option<String>,
+    pub helper_test_sha256: Option<String>,
+    /// Download cache; files go to `<dir>/<version>/`. Default:
+    /// `$XDG_CACHE_HOME/agentic-app-tester/uia2`, else
+    /// `~/.cache/agentic-app-tester/uia2`.
+    pub helper_cache_dir: Option<PathBuf>,
+    /// Base URL of the UiA2 helper releases; assets are fetched from
+    /// `<url>/v<version>/<asset>`. Point it at a mirror if GitHub is blocked.
+    pub helper_release_url: String,
     pub startup_timeout_secs: u64,
     pub unlock_step_delay_ms: u64,
 }
@@ -44,6 +60,12 @@ impl Default for AndroidConfig {
             port_range: [8200, 8299],
             server_apk: None,
             test_apk: None,
+            helper_auto_install: true,
+            helper_version: None,
+            helper_server_sha256: None,
+            helper_test_sha256: None,
+            helper_cache_dir: None,
+            helper_release_url: crate::transport::provision::DEFAULT_RELEASE_URL.into(),
             startup_timeout_secs: 30,
             unlock_step_delay_ms: 300,
         }

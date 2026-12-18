@@ -7,6 +7,7 @@
 
 pub mod adb;
 pub mod ports;
+pub mod provision;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use crate::error::{Result, ToolError, code};
 use crate::helper::HelperClient;
 use crate::runner::{Background, Cmd, CommandRunner};
 
-use adb::{Adb, UIA2_SERVER_PKG, UIA2_TEST_PKG};
+use adb::{Adb, UIA2_SERVER_PKG};
 
 /// Background processes owned on behalf of one device's helper.
 #[derive(Default)]
@@ -68,8 +69,9 @@ pub struct AndroidTransport {
 }
 
 impl AndroidTransport {
-    /// Forwards `host_port` to the UiA2 server port and makes sure the server
-    /// answers `/status`, installing/launching it if needed.
+    /// Forwards `host_port` to the UiA2 helper port and makes sure the helper
+    /// answers `/status`, installing (the pinned version) and launching it if
+    /// needed.
     pub async fn setup(
         &self,
         serial: &str,
@@ -87,7 +89,7 @@ impl AndroidTransport {
         if !launch_helper {
             return Err(ToolError::transport(
                 code::HELPER_UNREACHABLE,
-                format!("UiAutomator2 server not answering on host port {host_port}"),
+                format!("UiA2 helper not answering on host port {host_port}"),
             )
             .with_hint("Start it, or call start_session with launch_helper=true."));
         }
@@ -101,36 +103,25 @@ impl AndroidTransport {
             procs.kill_helper();
             Err(ToolError::transport(
                 code::HELPER_START_FAILED,
-                format!("UiAutomator2 server did not answer /status within {timeout:?}"),
+                format!("UiA2 helper did not answer /status within {timeout:?}"),
             )
             .with_hint(
-                "Check `adb logcat | grep -i uiautomator`; another UiAutomation client (e.g. a running Appium) can block it.",
+                "Check `adb logcat | grep -i uiautomator`; another UiAutomation client (e.g. another test framework's server) can block it.",
             ))
         }
     }
 
     async fn ensure_installed(&self, serial: &str) -> Result<()> {
-        let server = self
-            .adb
-            .is_package_installed(serial, UIA2_SERVER_PKG)
-            .await?;
-        let test = self.adb.is_package_installed(serial, UIA2_TEST_PKG).await?;
-        if server && test {
-            return Ok(());
+        let o = provision::Provisioner {
+            adb: &self.adb,
+            cfg: &self.cfg,
         }
-        match (&self.cfg.server_apk, &self.cfg.test_apk) {
-            (Some(s), Some(t)) => {
-                self.adb.install(serial, &s.to_string_lossy()).await?;
-                self.adb.install(serial, &t.to_string_lossy()).await
-            }
-            _ => Err(ToolError::transport(
-                code::HELPER_START_FAILED,
-                "UiAutomator2 server APKs are not installed on the device",
-            )
-            .with_hint(
-                "Install both appium-uiautomator2-server APKs with `adb install -r -g`, or set android.server_apk and android.test_apk in the config.",
-            )),
+        .ensure(serial)
+        .await?;
+        if o.installed {
+            tracing::info!(serial, version = ?o.version, "installed the UiA2 helper");
         }
+        Ok(())
     }
 
     pub async fn teardown(
@@ -292,10 +283,16 @@ mod tests {
     #[tokio::test]
     async fn android_launches_instrumentation_when_status_fails() {
         let port = free_port();
+        // The pinned helper is installed: nothing to install.
         let runner = FakeRunner::new(|c| {
             Ok(if c.args.contains(&"pm".to_string()) {
                 let pkg = c.args.last().unwrap();
                 Output::ok(format!("package:{pkg}\n"))
+            } else if c.args.contains(&"dumpsys".to_string()) {
+                let v = provision::HelperPin::builtin().version;
+                Output::ok(format!(
+                    "  Package [{UIA2_SERVER_PKG}] (1):\n    versionName={v}\n"
+                ))
             } else {
                 Output::ok("")
             })
@@ -323,14 +320,18 @@ mod tests {
     #[tokio::test]
     async fn android_missing_apks_is_transport_error_with_hint() {
         let port = free_port();
-        let runner = FakeRunner::default(); // pm list packages returns nothing
-        let t = android(runner.clone(), AndroidConfig::default());
+        let runner = FakeRunner::default(); // nothing installed
+        let cfg = AndroidConfig {
+            helper_auto_install: false,
+            ..Default::default()
+        };
+        let t = android(runner.clone(), cfg);
         let e = t
             .setup("emu-1", port, true, &mut HelperProcesses::default())
             .await
             .unwrap_err();
         assert!(e.is_transport());
-        assert!(e.hint.unwrap().contains("adb install"));
+        assert!(e.hint.unwrap().contains("helper_auto_install"));
         assert!(runner.spawn_lines().is_empty());
     }
 
@@ -338,9 +339,13 @@ mod tests {
     async fn android_installs_configured_apks() {
         let port = free_port();
         let runner = FakeRunner::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (sp, tp) = (dir.path().join("server.apk"), dir.path().join("test.apk"));
+        std::fs::write(&sp, "s").unwrap();
+        std::fs::write(&tp, "t").unwrap();
         let cfg = AndroidConfig {
-            server_apk: Some("/a/server.apk".into()),
-            test_apk: Some("/a/test.apk".into()),
+            server_apk: Some(sp.clone()),
+            test_apk: Some(tp.clone()),
             startup_timeout_secs: 0,
             ..Default::default()
         };
@@ -349,8 +354,8 @@ mod tests {
             .setup("emu-1", port, true, &mut HelperProcesses::default())
             .await;
         let lines = runner.lines();
-        assert!(lines.contains(&"adb -s emu-1 install -r -g /a/server.apk".to_string()));
-        assert!(lines.contains(&"adb -s emu-1 install -r -g /a/test.apk".to_string()));
+        assert!(lines.contains(&format!("adb -s emu-1 install -r -t {}", sp.display())));
+        assert!(lines.contains(&format!("adb -s emu-1 install -r -t {}", tp.display())));
     }
 
     #[tokio::test]

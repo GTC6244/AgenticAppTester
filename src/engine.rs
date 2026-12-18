@@ -20,6 +20,7 @@ use crate::lease::{DeviceLease, Leases};
 use crate::runner::{Cmd, CommandRunner};
 use crate::transport::adb::Adb;
 use crate::transport::ports::{PortAllocator, PortProbe, os_probe};
+use crate::transport::provision;
 use crate::transport::{AndroidTransport, HelperProcesses, IosTransport};
 use crate::uitree;
 use crate::unlock::adb::AdbPinUnlocker;
@@ -158,9 +159,14 @@ impl Engine {
                 let mut out = Vec::new();
                 for d in d {
                     let lease = self.lease_status(&d.serial).await;
-                    out.push(
-                        json!({"id": d.serial, "state": d.state, "model": d.model, "lease": lease}),
-                    );
+                    let mut v =
+                        json!({"id": d.serial, "state": d.state, "model": d.model, "lease": lease});
+                    // Installed vs pinned UiA2 helper (only reachable devices).
+                    if d.state == "device" {
+                        v["helper"] =
+                            provision::status(&self.adb, &self.cfg.android, &d.serial).await;
+                    }
+                    out.push(v);
                 }
                 json!(out)
             }
