@@ -83,17 +83,19 @@ fn io_err(what: &str, path: &Path, e: std::io::Error) -> ToolError {
     )
 }
 
-/// Turns a device id into a safe file name.
+/// Turns a device id into a safe file name. The encoding is injective (every
+/// byte outside `[A-Za-z0-9.-]` becomes `%XX`), so two distinct ids never
+/// share a lock file.
 fn file_name(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(id.len());
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// A held advisory lock. Dropping it deletes the record, then unlocks.
@@ -861,11 +863,27 @@ pub mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn similar_device_ids_do_not_share_a_lease() {
+        let l = leases(&temp_dir(), FakeRunner::default());
+        let _a = l
+            .acquire_device("10.0.0.5:5555", Platform::Android, None, false)
+            .await
+            .unwrap();
+        l.acquire_device("10.0.0.5_5555", Platform::Android, None, false)
+            .await
+            .unwrap();
+        assert_eq!(l.status("10.0.0.5_5555").await["state"], "available");
+    }
+
     #[test]
     fn device_ids_become_safe_file_names() {
-        assert_eq!(file_name("192.168.1.5:5555"), "192.168.1.5_5555");
-        assert_eq!(file_name("../x"), ".._x");
+        assert_eq!(file_name("192.168.1.5:5555"), "192.168.1.5%3A5555");
+        assert_eq!(file_name("../x"), "..%2Fx");
         assert_eq!(file_name("00008030-001A"), "00008030-001A");
+        // Distinct ids never share a lock file.
+        assert_ne!(file_name("10.0.0.5:5555"), file_name("10.0.0.5_5555"));
+        assert_ne!(file_name("a%3A"), file_name("a:"));
     }
 
     // ---- multi-process tests: the test binary re-executes itself ----
