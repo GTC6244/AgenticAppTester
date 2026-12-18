@@ -385,7 +385,7 @@ The native tree comes from Flutter's semantics tree and works on every build:
   semantics on. On iOS, XCUITest does the same. The first read right after launch can still be empty, so
   `get_ui_tree` re-fetches once when the tree is (nearly) empty, and adds a note if it is still empty.
 - **Stable ids for release builds:** add `Semantics(identifier: 'login_button', child: …)` (Flutter 3.19+). It
-  shows up as `resource-id` on Android and `accessibilityIdentifier` (WDA `name`) on iOS. Find it with
+  shows up as `resource-id` on Android and `accessibilityIdentifier` (WebDriverAgent `name`) on iOS. Find it with
   `find_elements { by: "id", value: "login_button" }` on both platforms. A bare id matches the exact
   resource-id, or `<pkg>:id/<id>` for native views. Using the same string as the widget's `ValueKey` lets one
   `flutter_key` locator work in debug builds and fall back to the same `id` in release builds.
