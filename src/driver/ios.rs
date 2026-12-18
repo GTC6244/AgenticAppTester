@@ -54,6 +54,9 @@ pub fn wda_locator(by: Locator, value: &str) -> Result<(&'static str, String)> {
                 "uiselector is Android-only; use id, accessibility_id, text, class, xpath, predicate or class_chain",
             ));
         }
+        Locator::FlutterKey | Locator::FlutterType | Locator::FlutterText => {
+            return Err(super::flutter_only(by));
+        }
     })
 }
 
