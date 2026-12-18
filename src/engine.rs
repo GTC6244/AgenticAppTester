@@ -1311,7 +1311,7 @@ impl Engine {
             Some(_) => match by.native_fallback() {
                 Some(native) => {
                     fallback = Some(
-                        json!({"source": "native", "locator": native, "flutter": s.flutter.note().await}),
+                        json!({"source": "native", "locator": native, "reason": s.flutter.note().await}),
                     );
                     native
                 }
@@ -1670,7 +1670,10 @@ impl Engine {
                     "stable_samples": settle.stable(),
                     "stable_ms": settle.stable_for(at).as_millis() as u64,
                     "waited_ms": at.as_millis() as u64,
-                    "flutter": s.flutter.note().await,
+                    // Re-reads after the first sample (the field before
+                    // the multi-sample settle).
+                    "polls": samples.saturating_sub(1),
+                    "reason": s.flutter.note().await,
                 });
                 if settle.empty() {
                     v["note"] = json!(
@@ -2606,7 +2609,7 @@ mod tests {
         assert_eq!(f["count"], 1);
         assert_eq!(f["fallback"]["source"], "native");
         assert_eq!(f["fallback"]["locator"], "id");
-        assert_eq!(f["fallback"]["flutter"], "unavailable (release)");
+        assert_eq!(f["fallback"]["reason"], "unavailable (release)");
         let err = e
             .find_elements(
                 None,
@@ -2625,10 +2628,15 @@ mod tests {
             (w["idle"].clone(), w["source"].clone()),
             (json!(true), json!("native_tree_settle"))
         );
-        assert_eq!(w["flutter"], "unavailable (release)");
+        assert_eq!(w["reason"], "unavailable (release)");
+        assert!(w["polls"].as_u64().unwrap() >= 2, "{w}");
         assert!(w["stable_samples"].as_u64().unwrap() >= 3, "{w}");
         let a = e.get_active_app(None).await.unwrap();
-        assert_eq!(a["flutter"], "unavailable (release)", "{a}");
+        // Still an object (clients read flutter.available), without the reason.
+        assert_eq!(a["flutter"]["available"], false, "{a}");
+        assert_eq!(a["flutter"]["mode"], "release", "{a}");
+        assert_eq!(a["flutter"]["summary"], "unavailable (release)", "{a}");
+        assert!(a["flutter"].get("capabilities").is_none(), "{a}");
     }
 
     #[tokio::test]
@@ -3439,7 +3447,7 @@ mod tests {
         assert!(w["stable_ms"].as_u64().unwrap() >= 200, "{w}");
         assert!(w["waited_ms"].as_u64().unwrap() >= 200, "{w}");
         assert!(w.get("note").is_none(), "{w}");
-        assert!(w["flutter"].is_string(), "{w}");
+        assert!(w["reason"].is_string(), "{w}");
 
         // A timeout shorter than the quiet window reports idle=false.
         let w = e.wait_for_idle(None, None, Some(100)).await.unwrap();

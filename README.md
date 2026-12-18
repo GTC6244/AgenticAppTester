@@ -518,7 +518,7 @@ one connected device) exists.
 | `press_key` | `back` (Android only), `home`, `enter`, `delete`, `tab`, `space`, `volume_up`/`volume_down`, `menu`, `app_switch`, or `keycode:<n>` (Android). |
 | `launch_app` / `terminate_app` | `launch_app` reports `locked`; on a locked device the app starts behind the lock screen and the result has a `warning` (unless `auto_unlock_on_start` unlocked it first). `app_id`: an Android package (or `package/activity`; letters, digits, `_` and `.` only, because it goes through `adb shell`) or an iOS bundle id. |
 | `get_active_app` | Returns the foreground app, plus `flutter: {available, mode, capabilities}` (re-detects the VM service when the foreground app changed or the connection dropped). |
-| `wait_for_idle` | `quiet_ms?`, `timeout_ms?`. Flutter VM service: no `Flutter.Frame` for `quiet_ms`. Otherwise: the native page source identical in `flutter.native_idle_samples` (3) samples in a row spanning `quiet_ms` if given, else at least `flutter.native_idle_min_quiet_ms` (1 s; an explicit `quiet_ms` is used as given, so an agent can trade robustness for latency); a (nearly) empty tree, as on a launch or splash screen, must hold still three times as long. Reports `samples`, `stable_samples`, `stable_ms`, `waited_ms`. Returns `idle: false` on timeout (not an error). |
+| `wait_for_idle` | `quiet_ms?`, `timeout_ms?`. Flutter VM service: no `Flutter.Frame` for `quiet_ms`. Otherwise: the native page source identical in `flutter.native_idle_samples` (3) samples in a row spanning `quiet_ms` if given, else at least `flutter.native_idle_min_quiet_ms` (1 s; an explicit `quiet_ms` is used as given, so an agent can trade robustness for latency); a (nearly) empty tree, as on a launch or splash screen, must hold still three times as long. Reports `samples` (and `polls`, the re-reads), `stable_samples`, `stable_ms`, `waited_ms` and `reason`. Returns `idle: false` on timeout (not an error). |
 | `is_locked` / `lock_device` | Lock state, and locking the screen. |
 | `unlock_device` | `pin?`, which falls back to the configured PIN. Uses adb on Android and the ESP32 keyboard on iOS. |
 | `screenshot` | PNG. A fallback only. |
@@ -680,8 +680,9 @@ back **silently** to the native path. `start_session`, `launch_app` and `get_act
 ```
 
 The full block (with `reason`) is reported once per session for each fallback state. Later `launch_app` /
-`get_active_app` responses carry just `"flutter": "unavailable (release)"`, and `wait_for_idle`, finder fallbacks
-and tree notes use the same short form, until the state changes (another app, a reconnect). An available widget
+`get_active_app` responses carry a compact block of the same shape,
+`"flutter": {"available": false, "mode": "release", "app": "…", "summary": "unavailable (release)"}`, and the
+`reason` of `wait_for_idle`, finder fallbacks and tree notes uses the short form, until the state changes (another app, a reconnect). An available widget
 tree is always reported in full.
 
 `mode` is `debug`, `profile`, `release`, `not_flutter`, `unknown` or `disabled`. In fallback,

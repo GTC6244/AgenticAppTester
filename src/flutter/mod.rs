@@ -430,8 +430,9 @@ impl FlutterContext {
     /// The `flutter` block for start_session / launch_app / get_active_app:
     /// the full [`status`](Self::status) while the widget tree is available,
     /// or the first time a fallback (with its reason) is reported in this
-    /// session; afterwards the short summary string, e.g.
-    /// `"unavailable (release)"`, until the state changes.
+    /// session; afterwards a compact object of the same shape (`available`,
+    /// `mode`, `app`, plus `summary`, e.g. `"unavailable (release)"`) without
+    /// the reason and capabilities, until the state changes.
     pub async fn report(&self) -> Value {
         let full = self.status().await;
         if full["available"] == json!(true) {
@@ -439,7 +440,12 @@ impl FlutterContext {
         }
         let inner = self.inner.lock().await;
         if self.mark_reported(&inner) {
-            json!(Self::summary_of(&inner))
+            json!({
+                "available": false,
+                "mode": inner.mode,
+                "app": inner.app,
+                "summary": Self::summary_of(&inner),
+            })
         } else {
             full
         }
@@ -1374,14 +1380,19 @@ pub(crate) mod tests {
             "{first}"
         );
         // Afterwards: the short form, also for notes.
-        assert_eq!(f.report().await, json!("unavailable (release)"));
+        let short = f.report().await;
+        assert_eq!(
+            short,
+            json!({"available": false, "mode": "release", "app": "com.x",
+                   "summary": "unavailable (release)"})
+        );
         assert_eq!(f.note().await, "unavailable (release)");
         assert_eq!(f.summary().await, "unavailable (release)");
         // A new state (another app) is reported in full again, once.
         f.set_unavailable(Some("com.y".into()), Mode::NotFlutter, "no Flutter engine")
             .await;
         assert_eq!(f.note().await, "no Flutter engine");
-        assert_eq!(f.report().await, json!("unavailable (not_flutter)"));
+        assert_eq!(f.report().await["summary"], "unavailable (not_flutter)");
 
         // An available widget tree is always reported in full.
         let vm = MockVm::start(debug_app(&[])).await;

@@ -457,8 +457,8 @@ impl AppTesterServer {
         description = "Launch (or bring to foreground) an app by package / bundle id. Reports locked: \
                        true|false; on a locked device the app starts behind the lock screen and the result has a \
                        warning (call unlock_device), unless auto_unlock_on_start unlocked it first. Also reports \
-                       the app's flutter block (a fallback reason is given in full once per session, later as e.g. \
-                       \"unavailable (release)\")."
+                       the app's flutter block (a fallback reason is given in full once per session, later as a compact \
+                       {available, mode, app, summary: \"unavailable (release)\"})."
     )]
     async fn launch_app(&self, Parameters(a): Parameters<AppArgs>) -> ToolResult {
         Ok(to_result(
