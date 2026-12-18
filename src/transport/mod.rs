@@ -124,7 +124,18 @@ impl AndroidTransport {
     }
 
     async fn ensure_installed(&self, serial: &str) -> Result<()> {
-        let pin = self.pins.get(serial).cloned().map(Pin::new).transpose()?;
+        // An unusable PIN must not fail sessions that need no install: it is
+        // then treated as absent (and never logged).
+        let pin = self
+            .pins
+            .get(serial)
+            .and_then(|p| match Pin::new(p.clone()) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(serial, error = %e.message, "ignoring the configured PIN for helper installs");
+                    None
+                }
+            });
         let o = provision::Provisioner {
             pin,
             unlock_step_delay: self.unlock_step_delay,
@@ -319,6 +330,18 @@ mod tests {
             runner.lines().last().unwrap(),
             &format!("adb -s emu-1 forward --remove tcp:{port}")
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_configured_pin_does_not_break_an_up_to_date_device() {
+        let server = ready_server().await;
+        let port = server.address().port();
+        let runner = pinned_device();
+        let mut t = android(runner.clone(), AndroidConfig::default());
+        t.pins.insert("emu-1".into(), "12 34".into());
+        let mut procs = HelperProcesses::default();
+        t.setup("emu-1", port, true, &mut procs).await.unwrap();
+        assert!(!runner.lines().iter().any(|l| l.contains(" install ")));
     }
 
     #[tokio::test]
