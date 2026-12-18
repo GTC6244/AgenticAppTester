@@ -248,10 +248,11 @@ impl Engine {
         launch_helper: bool,
     ) -> Result<Value> {
         let (device, platform) = self.resolve_new(device, platform).await?;
-        // Replace any existing session for this device (helper is kept).
+        // Replace any existing session for this device: its helper session,
+        // forward and port go (the helper process is kept).
         let old = self.sessions().remove(&device);
         if let Some(old) = old {
-            let _ = old.driver.end_session().await;
+            let _ = self.close(&old, false).await;
         }
         let preferred = port.or(self.cfg.device(&device).host_port);
         let mut procs = self.take_procs(&device);
@@ -294,17 +295,23 @@ impl Engine {
                 }
             };
         self.put_procs(&device, procs);
-        let session_id = driver.start_session(app_id.as_deref()).await?;
-        self.sessions().insert(
-            device.clone(),
-            Arc::new(Session {
-                device: device.clone(),
-                platform,
-                host_port,
-                driver,
-                unlocker,
-            }),
-        );
+        let session = Arc::new(Session {
+            device: device.clone(),
+            platform,
+            host_port,
+            driver,
+            unlocker,
+        });
+        let session_id = match session.driver.start_session(app_id.as_deref()).await {
+            Ok(id) => id,
+            Err(e) => {
+                // Undo the forward / port (and any helper session that was
+                // created before e.g. the app launch failed).
+                let _ = self.close(&session, false).await;
+                return Err(e);
+            }
+        };
+        self.sessions().insert(device.clone(), session);
         Ok(json!({
             "device": device,
             "platform": platform,
@@ -334,6 +341,17 @@ impl Engine {
     pub async fn end_session(&self, device: Option<&str>, stop_helper: bool) -> Result<Value> {
         let s = self.session(device)?;
         self.sessions().remove(&s.device);
+        let ended = self.close(&s, stop_helper).await;
+        Ok(json!({
+            "device": s.device,
+            "helper_stopped": stop_helper,
+            "session_delete": match ended { Ok(()) => json!("ok"), Err(e) => json!(e) },
+        }))
+    }
+
+    /// Deletes the helper session, tears down the forward and releases the
+    /// host port. Returns the result of the helper session delete.
+    async fn close(&self, s: &Session, stop_helper: bool) -> Result<()> {
         let ended = s.driver.end_session().await;
         let mut procs = self.take_procs(&s.device);
         match s.platform {
@@ -351,11 +369,7 @@ impl Engine {
         if !stop_helper {
             self.put_procs(&s.device, procs);
         }
-        Ok(json!({
-            "device": s.device,
-            "helper_stopped": stop_helper,
-            "session_delete": match ended { Ok(()) => json!("ok"), Err(e) => json!(e) },
-        }))
+        ended
     }
 
     pub async fn get_ui_tree(
@@ -691,6 +705,89 @@ mod tests {
         let e = engine(android_runner());
         let err = e.unlock_device(Some("emu-1"), None).await.unwrap_err();
         assert_eq!(err.code, code::INVALID_ARGUMENT);
+    }
+
+    #[tokio::test]
+    async fn failed_session_create_tears_down_forward_and_port() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": {}})))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/session"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(
+                json!({"value": {"error": "session not created", "message": "nope"}}),
+            ))
+            .mount(&s)
+            .await;
+        let port = s.address().port();
+        let runner = android_runner();
+        let e = engine(runner.clone());
+        let err = e
+            .start_session(Some("emu-1".into()), None, None, Some(port), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code::SESSION_NOT_CREATED);
+        assert!(
+            runner
+                .lines()
+                .contains(&format!("adb -s emu-1 forward --remove tcp:{port}"))
+        );
+        assert_eq!(e.android_ports.get("emu-1"), None);
+        assert!(e.session(Some("emu-1")).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_app_launch_deletes_the_helper_session() {
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let port = server.address().port();
+        let runner = FakeRunner::new(|c| {
+            Ok(if c.args.first().map(String::as_str) == Some("devices") {
+                Output::ok("List of devices attached\nemu-1\tdevice\n")
+            } else if c.args.iter().any(|a| a == "monkey") {
+                Output::ok("** No activities found to run, monkey aborted.")
+            } else {
+                Output::ok("")
+            })
+        });
+        let e = engine(runner.clone());
+        let err = e
+            .start_session(None, None, Some("com.missing".into()), Some(port), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code::APP_ERROR);
+        assert_eq!(e.android_ports.get("emu-1"), None);
+        assert!(
+            runner
+                .lines()
+                .contains(&format!("adb -s emu-1 forward --remove tcp:{port}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_a_session_removes_the_old_forward() {
+        let a = helper().await;
+        expect(&a, "DELETE", "/session/S", None, json!(null)).await;
+        let b = helper().await;
+        let (pa, pb) = (a.address().port(), b.address().port());
+        let runner = android_runner();
+        let e = engine(runner.clone());
+        e.start_session(None, None, None, Some(pa), true)
+            .await
+            .unwrap();
+        e.start_session(None, None, None, Some(pb), true)
+            .await
+            .unwrap();
+        assert!(
+            runner
+                .lines()
+                .contains(&format!("adb -s emu-1 forward --remove tcp:{pa}"))
+        );
+        assert_eq!(e.android_ports.get("emu-1"), Some(pb));
+        assert_eq!(e.session(None).unwrap().host_port, pb);
     }
 
     #[tokio::test]
