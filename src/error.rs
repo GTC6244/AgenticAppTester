@@ -44,6 +44,13 @@ pub mod code {
     pub const DEVICE_BUSY: &str = "device_busy";
     /// The lease state directory could not be used.
     pub const LEASE_ERROR: &str = "lease_error";
+    /// The Dart VM service could not be reached (forward / WebSocket).
+    pub const VM_SERVICE_UNREACHABLE: &str = "vm_service_unreachable";
+    /// The VM service connection dropped (hot restart, app killed) or a
+    /// request to it timed out.
+    pub const VM_SERVICE_LOST: &str = "vm_service_lost";
+    /// The Flutter app answered a VM service request with an error.
+    pub const FLUTTER_ERROR: &str = "flutter_error";
 
     // WebDriverAgent provisioning (`[ios.wda]`, see `crate::wda`). All transport.
     /// Provisioning is enabled but a required setting / env var is missing.

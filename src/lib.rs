@@ -6,6 +6,7 @@ pub mod config;
 pub mod driver;
 pub mod engine;
 pub mod error;
+pub mod flutter;
 pub mod helper;
 pub mod lease;
 pub mod mcp;
