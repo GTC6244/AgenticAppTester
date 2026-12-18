@@ -211,7 +211,7 @@ impl CommandRunner for SystemRunner {
             .await
             .map_err(|_| {
                 ToolError::transport(
-                    code::COMMAND_FAILED,
+                    code::COMMAND_TIMED_OUT,
                     format!("`{}` timed out after {:?}", cmd.display(), self.timeout),
                 )
             })?
@@ -294,6 +294,7 @@ pub mod fake {
     use std::sync::{Arc, Mutex};
 
     type Responder = dyn Fn(&Cmd) -> Result<Output> + Send + Sync;
+    type Hold = dyn Fn(&Cmd) -> bool + Send + Sync;
 
     #[derive(Clone)]
     pub struct FakeRunner {
@@ -301,6 +302,7 @@ pub mod fake {
         pub spawns: Arc<Mutex<Vec<Cmd>>>,
         pub killed: Arc<Mutex<Vec<String>>>,
         responder: Arc<Responder>,
+        hold: Option<Arc<Hold>>,
     }
 
     impl Default for FakeRunner {
@@ -316,6 +318,41 @@ pub mod fake {
                 spawns: Default::default(),
                 killed: Default::default(),
                 responder: Arc::new(f),
+                hold: None,
+            }
+        }
+
+        /// The same fake, but a command for which `hold` returns true does
+        /// not answer (it stays pending, like a slow `adb install`) until
+        /// `hold` returns false; then the responder answers it.
+        pub fn hold_while(mut self, hold: impl Fn(&Cmd) -> bool + Send + Sync + 'static) -> Self {
+            self.hold = Some(Arc::new(hold));
+            self
+        }
+
+        /// The same fake (shared recordings) on a device that has `version`
+        /// of the UiA2 helper server and its test package installed: answers
+        /// the provisioning queries and passes everything else through.
+        pub fn with_uia2_helper(&self, version: &str) -> Self {
+            use crate::transport::adb::{UIA2_SERVER_PKG, UIA2_TEST_PKG};
+            let inner = self.responder.clone();
+            let dumpsys =
+                format!("  Package [{UIA2_SERVER_PKG}] (1):\n    versionName={version}\n");
+            Self {
+                runs: self.runs.clone(),
+                spawns: self.spawns.clone(),
+                killed: self.killed.clone(),
+                hold: self.hold.clone(),
+                responder: Arc::new(move |c| {
+                    let a = c.args.join(" ");
+                    if a.ends_with(&format!("dumpsys package {UIA2_SERVER_PKG}")) {
+                        Ok(Output::ok(dumpsys.clone()))
+                    } else if a.ends_with(&format!("pm list packages {UIA2_TEST_PKG}")) {
+                        Ok(Output::ok(format!("package:{UIA2_TEST_PKG}\n")))
+                    } else {
+                        inner(c)
+                    }
+                }),
             }
         }
 
@@ -373,6 +410,11 @@ pub mod fake {
     impl CommandRunner for FakeRunner {
         async fn run(&self, cmd: &Cmd) -> Result<Output> {
             self.runs.lock().unwrap().push(cmd.clone());
+            if let Some(hold) = &self.hold {
+                while hold(cmd) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
             (self.responder)(cmd)
         }
 

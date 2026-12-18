@@ -219,6 +219,8 @@ impl AppTesterServer {
     #[tool(
         description = "List connected Android (adb) and iOS devices with their lease state (available, \
                        leased_by_me, leased_by_other with pid/session/age), plus this server's sessions. \
+                       Android devices also report the UiA2 helper: installed vs pinned version and \
+                       up_to_date (start_session installs the pinned one when needed). \
                        Also cleans up leases left by crashed servers."
     )]
     async fn list_devices(&self) -> ToolResult {
@@ -228,7 +230,7 @@ impl AppTesterServer {
     #[tool(
         description = "Start an automation session on a device: leases the device (fails with device_busy if \
                        another agent's server holds it), allocates a per-device host port, sets up the \
-                       port forward, makes sure the on-device helper (UiAutomator2 server / WebDriverAgent) answers \
+                       port forward, makes sure the on-device helper (the UiA2 helper / WebDriverAgent) answers \
                        /status (launching it if needed), creates a helper session and optionally launches app_id."
     )]
     async fn start_session(
@@ -477,7 +479,7 @@ impl AppTesterServer {
     }
 }
 
-const INSTRUCTIONS: &str = "Drives native mobile apps through on-device UI automation (Android UiAutomator2 server, \
+const INSTRUCTIONS: &str = "Drives native mobile apps through on-device UI automation (Android: the UiA2 helper, \
 iOS WebDriverAgent). Flow: list_devices -> start_session -> get_ui_tree / find_elements -> tap / type_text / swipe. \
 Element IDs are ephemeral: after any UI change, re-query instead of reusing old IDs. Tool errors carry \
 error.kind: 'transport' (port forward / helper / adb / keyboard plumbing broke: end_session + start_session) or \

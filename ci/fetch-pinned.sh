@@ -1,28 +1,59 @@
 #!/usr/bin/env bash
-# Downloads the pinned E2E dependencies into a directory and verifies their
-# SHA-256. Usage: ci/fetch-pinned.sh <android|ios> <dest-dir>
+# Downloads pinned dependencies into a directory and verifies their SHA-256.
+# Usage:
+#   ci/fetch-pinned.sh android <dest-dir>   # ApiDemos (the Android E2E app under test)
+#   ci/fetch-pinned.sh uia2 <dest-dir>      # the pinned UiA2 helper APKs, for offline
+#                                           # mode (android.server_apk / test_apk)
+#   ci/fetch-pinned.sh ios <dest-dir>       # prebuilt WebDriverAgent simulator build
+#   ci/fetch-pinned.sh uia2-hashes          # print the hashes of the UiA2 helper release
+#                                           # named in src/transport/uia2_pin.env (bumping)
 #
-# Android: appium-uiautomator2-server (issue #3, auto-install, has not landed,
-# so the APKs are pinned here) and the Appium ApiDemos app (the AUT).
-# iOS: the prebuilt, unsigned WebDriverAgent simulator build.
+# The UiA2 helper version and hashes live in src/transport/uia2_pin.env, which
+# the server compiles in; the server downloads and installs the helper itself,
+# so the E2E run does not need this script for it.
 #
-# To bump a version: change the URL, run the script, and replace the hash
-# with the one it reports.
+# To bump ApiDemos or WDA: change the version here, run the script, and
+# replace the hash with the one it reports.
 set -euo pipefail
 
-platform=${1:?usage: fetch-pinned.sh <android|ios> <dest-dir>}
-dest=${2:?usage: fetch-pinned.sh <android|ios> <dest-dir>}
+usage="usage: fetch-pinned.sh <android|uia2|ios> <dest-dir> | fetch-pinned.sh uia2-hashes"
+platform=${1:?$usage}
 
-UIA2=v10.6.6
+# shellcheck source=../src/transport/uia2_pin.env
+source "$(dirname "$0")/../src/transport/uia2_pin.env"
+UIA2_URL="https://github.com/appium/appium-uiautomator2-server/releases/download/v$UIA2_VERSION"
 APIDEMOS=v6.0.18
 WDA=v16.15.3
+
+if command -v sha256sum >/dev/null; then
+	sha() { sha256sum "$1" | cut -d' ' -f1; }
+else
+	sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+fi
+
+if [[ "$platform" == uia2-hashes ]]; then
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	curl -fsSL --retry 3 -o "$tmp/server.apk" "$UIA2_URL/appium-uiautomator2-server-v$UIA2_VERSION.apk"
+	curl -fsSL --retry 3 -o "$tmp/test.apk" "$UIA2_URL/appium-uiautomator2-server-debug-androidTest.apk"
+	echo "UIA2_VERSION=$UIA2_VERSION"
+	echo "UIA2_SERVER_SHA256=$(sha "$tmp/server.apk")"
+	echo "UIA2_TEST_SHA256=$(sha "$tmp/test.apk")"
+	exit 0
+fi
+
+dest=${2:?$usage}
 
 case "$platform" in
 android)
 	files=(
-		"https://github.com/appium/appium-uiautomator2-server/releases/download/$UIA2/appium-uiautomator2-server-$UIA2.apk 8ff760a2a86b487f53090fbdcd5b0360e67d02bb811887d527a9557b0d59c80d uia2-server.apk"
-		"https://github.com/appium/appium-uiautomator2-server/releases/download/$UIA2/appium-uiautomator2-server-debug-androidTest.apk e6f729287d72351388fd66597c35b69988b9091a7011954bf92a55d416cb1e1c uia2-test.apk"
 		"https://github.com/appium/android-apidemos/releases/download/$APIDEMOS/ApiDemos-debug.apk a9eecf37b26cd084855c530db81c2bb1b91f4c1b095a04f47aa7c20e2791f686 ApiDemos-debug.apk"
+	)
+	;;
+uia2)
+	files=(
+		"$UIA2_URL/appium-uiautomator2-server-v$UIA2_VERSION.apk $UIA2_SERVER_SHA256 uia2-server.apk"
+		"$UIA2_URL/appium-uiautomator2-server-debug-androidTest.apk $UIA2_TEST_SHA256 uia2-test.apk"
 	)
 	;;
 ios)
@@ -35,12 +66,6 @@ ios)
 	exit 2
 	;;
 esac
-
-if command -v sha256sum >/dev/null; then
-	sha() { sha256sum "$1" | cut -d' ' -f1; }
-else
-	sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
-fi
 
 mkdir -p "$dest"
 for entry in "${files[@]}"; do

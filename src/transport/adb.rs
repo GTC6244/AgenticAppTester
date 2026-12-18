@@ -103,9 +103,14 @@ impl Adb {
         run_ok(self.runner.as_ref(), &cmd).await.map(|_| ())
     }
 
-    pub async fn install(&self, serial: &str, apk: &str) -> Result<()> {
-        let cmd = self.cmd(Some(serial), ["install", "-r", "-g", apk]);
-        run_ok(self.runner.as_ref(), &cmd).await.map(|_| ())
+    /// `adb -s <serial> <args...>`; the exit status is returned as `Output`
+    /// (callers that parse failure output, e.g. `install`).
+    pub async fn run<I, S>(&self, serial: &str, args: I) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.runner.run(&self.cmd(Some(serial), args)).await
     }
 
     pub async fn is_package_installed(&self, serial: &str, pkg: &str) -> Result<bool> {
@@ -114,7 +119,7 @@ impl Adb {
         Ok(out.stdout.lines().any(|l| l.trim() == want))
     }
 
-    /// Starts the UiAutomator2 server instrumentation in the background.
+    /// Starts the UiA2 helper instrumentation in the background.
     pub async fn start_uia2_instrumentation(&self, serial: &str) -> Result<Box<dyn Background>> {
         let cmd = self.cmd(
             Some(serial),
