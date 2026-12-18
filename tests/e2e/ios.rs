@@ -113,6 +113,11 @@ fn ios_simulator_end_to_end() {
         json!({"filter_by": "accessibility_id", "filter_value": "General"}),
     );
     assert!(filtered["matches"].as_u64().unwrap_or(0) >= 1, "{filtered}");
+    let raw = c.ok("get_ui_tree", json!({"raw": true}));
+    assert!(
+        raw.to_string().contains("XCUIElementTypeApplication"),
+        "raw tree: {raw}"
+    );
 
     step(c, "type_text / clear in the search field");
     let field = c.ok(
@@ -143,6 +148,35 @@ fn ios_simulator_end_to_end() {
     c.ok("launch_app", json!({"app_id": AUT}));
 
     step(c, "find_elements / tap -> General");
+    let general = c.find_one("accessibility_id", "General", UI_TIMEOUT);
+    c.ok("tap", json!({"element_id": general["id"]}));
+    c.wait_tree(&["label=\"About\""], UI_TIMEOUT);
+
+    step(c, "stale element id is an app error");
+    let e = c.err("tap", json!({"element_id": general["id"]}));
+    assert_eq!(e["kind"], "app", "{e}");
+
+    step(c, "long_press");
+    // On the About cell's label: a long press does not navigate.
+    let about = c.find_one("accessibility_id", "About", UI_TIMEOUT);
+    c.ok(
+        "long_press",
+        json!({"element_id": about["id"], "duration_ms": 600}),
+    );
+    c.wait_tree(&["label=\"About\""], UI_TIMEOUT);
+
+    step(c, "tap by coordinates -> About");
+    let about = c.find_one("accessibility_id", "About", UI_TIMEOUT);
+    let r = &about["rect"];
+    let (x, y) = (
+        r["x"].as_f64().unwrap() + r["width"].as_f64().unwrap() / 2.0,
+        r["y"].as_f64().unwrap() + r["height"].as_f64().unwrap() / 2.0,
+    );
+    c.ok("tap", json!({"x": x, "y": y}));
+    c.wait_tree(&["label=\"iOS Version\""], UI_TIMEOUT);
+    // Back to General: relaunch at the root list and tap it again.
+    c.ok("terminate_app", json!({"app_id": AUT}));
+    c.ok("launch_app", json!({"app_id": AUT}));
     let general = c.find_one("accessibility_id", "General", UI_TIMEOUT);
     c.ok("tap", json!({"element_id": general["id"]}));
     c.wait_tree(&["label=\"About\""], UI_TIMEOUT);
@@ -187,4 +221,11 @@ fn ios_simulator_end_to_end() {
     assert_eq!(end["session_delete"], "ok", "{end}");
     let e = c.err("get_ui_tree", json!({}));
     assert_eq!(e["code"], "no_session", "{e}");
+    let devices = c.ok("list_devices", json!({}));
+    let me = devices["ios"]
+        .as_array()
+        .and_then(|a| a.iter().find(|d| d["id"] == udid))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(me["lease"]["state"], "available", "{devices}");
 }
