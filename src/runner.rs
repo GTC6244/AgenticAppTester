@@ -18,6 +18,18 @@ pub struct Cmd {
     pub args: Vec<String>,
     pub stdin: Option<String>,
     pub sensitive: bool,
+    /// Streaming command (e.g. a syslog tail): read its stdout for at most
+    /// this long, then stop it and return what it printed (status 0).
+    pub capture: Option<Capture>,
+}
+
+/// How long to read a streaming command, and an optional line that ends the
+/// capture early.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    pub window: Duration,
+    /// Stop as soon as a line containing this text was read.
+    pub until: Option<String>,
 }
 
 impl Cmd {
@@ -31,7 +43,17 @@ impl Cmd {
             args: args.into_iter().map(Into::into).collect(),
             stdin: None,
             sensitive: false,
+            capture: None,
         }
+    }
+
+    /// Runs the command as a stream: see [`Capture`].
+    pub fn capture(mut self, window: Duration, until: Option<&str>) -> Self {
+        self.capture = Some(Capture {
+            window,
+            until: until.map(str::to_string),
+        });
+        self
     }
 
     pub fn stdin(mut self, input: impl Into<String>) -> Self {
@@ -164,6 +186,9 @@ fn spawn_error(cmd: &Cmd, e: std::io::Error) -> ToolError {
 impl CommandRunner for SystemRunner {
     async fn run(&self, cmd: &Cmd) -> Result<Output> {
         tracing::debug!(command = %cmd.display(), "run");
+        if let Some(c) = &cmd.capture {
+            return capture(cmd, c).await;
+        }
         let mut command = tokio::process::Command::new(&cmd.program);
         command
             .args(&cmd.args)
@@ -213,6 +238,33 @@ impl CommandRunner for SystemRunner {
             child,
         }))
     }
+}
+
+/// Reads a streaming command's stdout for `c.window` (or until a line
+/// containing `c.until`), then kills it.
+async fn capture(cmd: &Cmd, c: &Capture) -> Result<Output> {
+    use tokio::io::AsyncBufReadExt;
+    let mut child = tokio::process::Command::new(&cmd.program)
+        .args(&cmd.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| spawn_error(cmd, e))?;
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    let mut out = String::new();
+    let deadline = tokio::time::Instant::now() + c.window;
+    while let Ok(Ok(Some(line))) = tokio::time::timeout_at(deadline, lines.next_line()).await {
+        out.push_str(&line);
+        out.push('\n');
+        if c.until.as_deref().is_some_and(|u| line.contains(u)) {
+            break;
+        }
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    Ok(Output::ok(out))
 }
 
 struct SystemChild {
@@ -357,6 +409,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!e.message.contains("1234"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn capture_stops_at_the_marker_or_the_window() {
+        let r = SystemRunner::default();
+        let c = Cmd::new("sh", ["-c", "echo a; echo found it; sleep 5; echo late"])
+            .capture(Duration::from_secs(4), Some("found"));
+        let t = std::time::Instant::now();
+        let out = r.run(&c).await.unwrap();
+        assert_eq!(out.stdout, "a\nfound it\n");
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let c = Cmd::new("sh", ["-c", "echo a; sleep 5"]).capture(Duration::from_millis(300), None);
+        assert_eq!(r.run(&c).await.unwrap().stdout, "a\n");
     }
 
     #[tokio::test]

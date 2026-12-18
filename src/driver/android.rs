@@ -62,6 +62,9 @@ pub fn uia2_locator(by: Locator, value: &str) -> Result<(&'static str, String)> 
                 "locator {by:?} is iOS-only; use id, accessibility_id, text, class, xpath or uiselector"
             )));
         }
+        Locator::FlutterKey | Locator::FlutterType | Locator::FlutterText => {
+            return Err(super::flutter_only(by));
+        }
     })
 }
 

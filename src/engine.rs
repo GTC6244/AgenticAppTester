@@ -16,6 +16,8 @@ use crate::driver::android::AndroidUiA2Driver;
 use crate::driver::ios::IosWdaDriver;
 use crate::driver::{DeviceDriver, Locator, Platform, Target};
 use crate::error::{Result, ToolError, code};
+use crate::flutter::discovery::{self, VmUri};
+use crate::flutter::{self as fl, FlutterContext, Forward, Mode};
 use crate::lease::{DeviceLease, Leases};
 use crate::runner::{Cmd, CommandRunner};
 use crate::transport::adb::Adb;
@@ -33,6 +35,20 @@ pub struct Session {
     pub host_port: u16,
     pub driver: Arc<dyn DeviceDriver>,
     pub unlocker: Arc<dyn PinUnlocker>,
+    /// Optional Flutter VM service layer (falls back to native silently).
+    pub flutter: FlutterContext,
+}
+
+/// Where `get_ui_tree` reads from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UiSource {
+    /// UiA2 helper / WebDriverAgent page source (Flutter: semantics nodes only).
+    #[default]
+    Native,
+    /// Flutter widget tree from the VM service inspector (debug builds);
+    /// falls back to native with a note when unavailable.
+    Flutter,
 }
 
 pub struct Engine {
@@ -47,6 +63,9 @@ pub struct Engine {
     client: Mutex<Option<String>>,
     android_ports: PortAllocator,
     ios_ports: PortAllocator,
+    /// Host ports for Dart VM service forwards (real devices).
+    flutter_android_ports: PortAllocator,
+    flutter_ios_ports: PortAllocator,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// Helper processes per device; outlive sessions (helper lifecycle is
     /// separate from the AUT/session lifecycle).
@@ -79,7 +98,24 @@ impl Engine {
                 Platform::Android,
                 leases.clone(),
             ),
-            ios_ports: PortAllocator::new(cfg.ios.port_range, probe, Platform::Ios, leases.clone()),
+            ios_ports: PortAllocator::new(
+                cfg.ios.port_range,
+                probe.clone(),
+                Platform::Ios,
+                leases.clone(),
+            ),
+            flutter_android_ports: PortAllocator::new(
+                cfg.flutter.port_range,
+                probe.clone(),
+                Platform::Android,
+                leases.clone(),
+            ),
+            flutter_ios_ports: PortAllocator::new(
+                cfg.flutter.port_range,
+                probe,
+                Platform::Ios,
+                leases.clone(),
+            ),
             leases,
             device_leases: Mutex::new(HashMap::new()),
             client: Mutex::new(None),
@@ -518,8 +554,15 @@ impl Engine {
             host_port,
             driver,
             unlocker,
+            flutter: FlutterContext::new(self.cfg.flutter.clone()),
         });
-        let session_id = match session.driver.start_session(app_id.as_deref()).await {
+        // On an iOS device the VM service URI is only printed at launch, so
+        // the syslog is read while the app starts.
+        let (started, captured) = tokio::join!(
+            session.driver.start_session(app_id.as_deref()),
+            self.launch_capture(&session, app_id.is_some())
+        );
+        let session_id = match started {
             Ok(id) => id,
             Err(e) => {
                 // Undo the forward / port (and any helper session that was
@@ -528,6 +571,9 @@ impl Engine {
                 return Err(e);
             }
         };
+        self.detect_flutter(&session, app_id.clone(), app_id.is_some(), captured)
+            .await;
+        let flutter = session.flutter.status().await;
         self.sessions().insert(device.clone(), session);
         if let Some(l) = self.device_leases().get_mut(&device)
             && let Err(e) = l.update(|r| {
@@ -544,7 +590,387 @@ impl Engine {
             "host_port": host_port,
             "session_id": session_id,
             "app_id": app_id,
+            "flutter": flutter,
         }))
+    }
+
+    // ---- Flutter VM service ------------------------------------------------
+
+    fn ios_is_simulator(&self) -> bool {
+        // No forwarder = WebDriverAgent (and the VM service) on the host's loopback.
+        self.cfg.ios.forward_command.is_empty()
+    }
+
+    /// Reads an iOS device's syslog while an app launches (`None` elsewhere).
+    async fn launch_capture(&self, s: &Session, launching: bool) -> Option<String> {
+        if !launching
+            || !self.cfg.flutter.enabled
+            || s.platform != Platform::Ios
+            || self.ios_is_simulator()
+        {
+            return None;
+        }
+        let cmd = self.ios_log_cmd(&self.cfg.flutter.ios_device_log_command, &s.device)?;
+        let window = Duration::from_millis(self.cfg.flutter.discovery_timeout_ms);
+        let cmd = cmd.capture(window, Some("listening on"));
+        match self.runner.run(&cmd).await {
+            Ok(o) => Some(o.stdout),
+            Err(e) => {
+                tracing::debug!(error = %e, "iOS syslog capture failed");
+                Some(String::new())
+            }
+        }
+    }
+
+    fn ios_log_cmd(&self, template: &[String], udid: &str) -> Option<Cmd> {
+        let t = crate::config::expand(template, &[("udid", udid)]);
+        let (program, args) = t.split_first()?;
+        Some(Cmd::new(program.clone(), args.to_vec()))
+    }
+
+    /// The foreground app's package / bundle id.
+    async fn foreground_app(&self, s: &Session) -> Option<(String, Option<u32>)> {
+        let v = s.driver.active_app().await.ok()?;
+        let app = v["package"].as_str().or_else(|| v["bundleId"].as_str())?;
+        Some((app.to_string(), v["pid"].as_u64().map(|p| p as u32)))
+    }
+
+    async fn teardown_flutter_forward(&self, s: &Session, f: Forward) {
+        match f {
+            Forward::None => {}
+            Forward::Adb { serial, host_port } => {
+                if let Err(e) = self.adb.remove_forward(&serial, host_port).await {
+                    tracing::warn!(error = %e, "removing VM service forward failed");
+                }
+                self.flutter_android_ports.release(&s.device);
+            }
+            Forward::Proc { mut proc, .. } => {
+                proc.kill();
+                self.flutter_ios_ports.release(&s.device);
+            }
+        }
+    }
+
+    /// Looks for the app's Dart VM service and connects to it. Never fails:
+    /// without one, the session silently stays on the native path and the
+    /// reason is recorded for `capabilities`.
+    async fn detect_flutter(
+        &self,
+        s: &Session,
+        app: Option<String>,
+        launched: bool,
+        captured: Option<String>,
+    ) {
+        if !self.cfg.flutter.enabled {
+            return;
+        }
+        let _detecting = s.flutter.detect_guard().await;
+        let old = s.flutter.take_forward().await;
+        self.teardown_flutter_forward(s, old).await;
+        let fg = self.foreground_app(s).await;
+        let (app, pid) = match (app, fg) {
+            (Some(a), Some((f, pid))) if a == f => (a, pid),
+            (Some(a), _) => (a, None),
+            (None, Some((f, pid))) => (f, pid),
+            (None, None) => {
+                let _ = s
+                    .flutter
+                    .set_unavailable(
+                        None,
+                        Mode::Unknown,
+                        "no app under test known (pass app_id to start_session, or call get_active_app \
+                         with the app in the foreground)",
+                    )
+                    .await;
+                return;
+            }
+        };
+        let found = match s.platform {
+            Platform::Android => self.android_vm_uri(&s.device, &app, launched).await,
+            Platform::Ios => {
+                self.ios_vm_uri(&s.device, &app, pid, launched, captured)
+                    .await
+            }
+        };
+        let uri = match found {
+            Ok(u) => u,
+            Err((mode, reason)) => {
+                let _ = s.flutter.set_unavailable(Some(app), mode, reason).await;
+                return;
+            }
+        };
+        if let Err(e) = self.attach_flutter(s, app.clone(), uri).await {
+            let _ = s
+                .flutter
+                .set_unavailable(
+                    Some(app),
+                    Mode::Unknown,
+                    format!("could not forward the VM service: {}", e.message),
+                )
+                .await;
+        }
+    }
+
+    async fn attach_flutter(&self, s: &Session, app: String, uri: VmUri) -> Result<()> {
+        let (host_port, forward, scale) = match s.platform {
+            Platform::Android => {
+                let host = self.flutter_android_ports.allocate(&s.device, None).await?;
+                if let Err(e) = self.adb.forward(&s.device, host, uri.port).await {
+                    self.flutter_android_ports.release(&s.device);
+                    return Err(e);
+                }
+                let scale = match self.adb.shell(&s.device, ["wm", "density"]).await {
+                    Ok(o) => discovery::parse_wm_density(&o.stdout).unwrap_or(1.0),
+                    Err(_) => 1.0,
+                };
+                let f = Forward::Adb {
+                    serial: s.device.clone(),
+                    host_port: host,
+                };
+                (host, f, scale)
+            }
+            Platform::Ios if self.ios_is_simulator() => (uri.port, Forward::None, 1.0),
+            Platform::Ios => {
+                let host = self.flutter_ios_ports.allocate(&s.device, None).await?;
+                let t = crate::config::expand(
+                    &self.cfg.ios.forward_command,
+                    &[
+                        ("udid", &s.device),
+                        ("host_port", &host.to_string()),
+                        ("device_port", &uri.port.to_string()),
+                    ],
+                );
+                let (program, args) = t.split_first().expect("non-empty forward_command");
+                let proc = match self
+                    .runner
+                    .spawn(&Cmd::new(program.clone(), args.to_vec()))
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.flutter_ios_ports.release(&s.device);
+                        return Err(e);
+                    }
+                };
+                let pid = self.leases.identify(proc.pid()).await;
+                self.flutter_ios_ports.set_forwarder(&s.device, pid);
+                // Give the forwarder a moment to listen.
+                tokio::time::sleep(self.forward_grace.min(Duration::from_millis(500))).await;
+                (
+                    host,
+                    Forward::Proc {
+                        host_port: host,
+                        proc,
+                    },
+                    1.0,
+                )
+            }
+        };
+        let endpoint = format!("127.0.0.1:{host_port} (device port {})", uri.port);
+        // On success this is the forward it replaced (none: detection holds
+        // the lock and took it first); on failure, the new one.
+        let stale = match s
+            .flutter
+            .attach(Some(app), &uri.ws_url(host_port), endpoint, forward, scale)
+            .await
+        {
+            Ok(old) | Err(old) => old,
+        };
+        self.teardown_flutter_forward(s, stale).await;
+        Ok(())
+    }
+
+    /// VM service URI from `adb logcat` for the app's pid.
+    async fn android_vm_uri(
+        &self,
+        serial: &str,
+        app: &str,
+        launched: bool,
+    ) -> std::result::Result<VmUri, (Mode, String)> {
+        let pkg = app.split('/').next().unwrap_or(app);
+        let start = std::time::Instant::now();
+        let timeout = Duration::from_millis(if launched {
+            self.cfg.flutter.discovery_timeout_ms
+        } else {
+            0
+        });
+        let poll = Duration::from_millis(250);
+        let mut pid = None;
+        let mut log = String::new();
+        let mut engine_seen: Option<std::time::Instant> = None;
+        let mut pid_seen = start;
+        loop {
+            if pid.is_none() {
+                pid = self
+                    .adb
+                    .shell(serial, ["pidof", pkg])
+                    .await
+                    .ok()
+                    .and_then(|o| discovery::parse_pid(&o.stdout));
+                pid_seen = std::time::Instant::now();
+            }
+            if let Some(p) = pid {
+                let cmd = Cmd::new(
+                    self.cfg.android.adb.clone(),
+                    [
+                        "-s",
+                        serial,
+                        "logcat",
+                        "-d",
+                        "-v",
+                        "threadtime",
+                        "--pid",
+                        &p.to_string(),
+                    ],
+                );
+                if let Ok(o) = crate::runner::run_ok(self.runner.as_ref(), &cmd).await {
+                    log = o.stdout;
+                }
+                if let Some(u) = discovery::find_last(&log, Some(p)) {
+                    return Ok(u);
+                }
+                // The URI comes right after the engine loads: stop early for
+                // a non-Flutter app (no engine 2 s after the process
+                // appeared; a cold start can take a while to load it) or a
+                // release build (engine up for 2 s, still no URI).
+                if discovery::shows_flutter_engine(&log) {
+                    let seen = *engine_seen.get_or_insert_with(std::time::Instant::now);
+                    if seen.elapsed() >= Duration::from_millis(2000) {
+                        break;
+                    }
+                } else if pid_seen.elapsed() >= Duration::from_millis(2000) {
+                    break;
+                }
+            }
+            if start.elapsed() >= timeout {
+                break;
+            }
+            tokio::time::sleep(poll).await;
+        }
+        Err(match pid {
+            None => (Mode::Unknown, format!("{pkg} is not running")),
+            Some(_) if discovery::shows_flutter_engine(&log) => (
+                Mode::Release,
+                format!(
+                    "{pkg} runs a Flutter engine but printed no Dart VM service URI: a release build \
+                     (no VM service). Native semantics only; add Semantics(identifier: …) for stable ids"
+                ),
+            ),
+            Some(_) if launched => (
+                Mode::NotFlutter,
+                format!("no Flutter engine in {pkg}'s log"),
+            ),
+            Some(_) => (
+                Mode::Unknown,
+                format!(
+                    "no Dart VM service URI in the log for {pkg} (log rotated, release build or not \
+                     Flutter); relaunch it with launch_app to detect it"
+                ),
+            ),
+        })
+    }
+
+    /// VM service URI from the simulator log, or a syslog capture taken
+    /// during the launch on a device.
+    async fn ios_vm_uri(
+        &self,
+        udid: &str,
+        app: &str,
+        pid: Option<u32>,
+        launched: bool,
+        captured: Option<String>,
+    ) -> std::result::Result<VmUri, (Mode, String)> {
+        if !self.ios_is_simulator() {
+            let Some(log) = captured else {
+                return Err((
+                    Mode::Unknown,
+                    format!(
+                        "an iOS device prints the VM service URI only when {app} launches; call launch_app \
+                         (or start_session with app_id) to detect it"
+                    ),
+                ));
+            };
+            // The capture holds only lines from the launch window, but other
+            // apps may print a URI too: with a known pid, only its line counts.
+            let hit = match pid {
+                Some(p) => discovery::find_last(&log, Some(p)),
+                None => discovery::find_last(&log, None),
+            };
+            return hit.ok_or_else(|| {
+                    (
+                        Mode::Unknown,
+                        format!(
+                            "no Dart VM service URI in the device syslog while {app} launched: a release \
+                             build or not a Flutter app (or flutter.ios_device_log_command is not available)"
+                        ),
+                    )
+                });
+        }
+        // A simulator app's bundle is on this host: no Flutter.framework, no
+        // need to search the log.
+        let container = Cmd::new("xcrun", ["simctl", "get_app_container", udid, app]);
+        if let Ok(o) = crate::runner::run_ok(self.runner.as_ref(), &container).await {
+            let dir = std::path::Path::new(o.stdout.trim());
+            if dir.is_dir() && !dir.join("Frameworks/Flutter.framework").exists() {
+                return Err((
+                    Mode::NotFlutter,
+                    format!("{app} has no Flutter.framework (not a Flutter app)"),
+                ));
+            }
+        }
+        // The log spans every app on the simulator: without the app's pid
+        // another Flutter app's URI could be taken, so look the pid up.
+        let pid = match pid {
+            Some(p) => p,
+            None => {
+                let list = Cmd::new("xcrun", ["simctl", "spawn", udid, "launchctl", "list"]);
+                let found = crate::runner::run_ok(self.runner.as_ref(), &list)
+                    .await
+                    .ok()
+                    .and_then(|o| discovery::parse_launchctl_pid(&o.stdout, app));
+                match found {
+                    Some(p) => p,
+                    None => {
+                        return Err((
+                            Mode::Unknown,
+                            format!(
+                                "{app} is not running on the simulator (no pid), so its VM service URI \
+                                 cannot be told apart from other apps'; launch it with launch_app"
+                            ),
+                        ));
+                    }
+                }
+            }
+        };
+        let Some(cmd) = self.ios_log_cmd(&self.cfg.flutter.ios_simulator_log_command, udid) else {
+            return Err((
+                Mode::Unknown,
+                "flutter.ios_simulator_log_command is empty".into(),
+            ));
+        };
+        let start = std::time::Instant::now();
+        let timeout = Duration::from_millis(if launched {
+            self.cfg.flutter.discovery_timeout_ms
+        } else {
+            0
+        });
+        loop {
+            if let Ok(o) = crate::runner::run_ok(self.runner.as_ref(), &cmd).await
+                && let Some(u) = discovery::find_last(&o.stdout, Some(pid))
+            {
+                return Ok(u);
+            }
+            if start.elapsed() >= timeout {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Err((
+            Mode::Unknown,
+            format!(
+                "no Dart VM service URI in the simulator log for {app}: a release build or not a Flutter app"
+            ),
+        ))
     }
 
     fn android_transport(&self) -> AndroidTransport {
@@ -597,6 +1023,13 @@ impl Engine {
     /// Deletes the helper session, tears down the forward and releases the
     /// host port. Returns the result of the helper session delete.
     async fn close(&self, s: &Session, stop_helper: bool) -> Result<()> {
+        {
+            // Waits for a detection in flight, so it cannot re-attach a
+            // forward after this teardown.
+            let _detecting = s.flutter.detect_guard().await;
+            let f = s.flutter.take_forward().await;
+            self.teardown_flutter_forward(s, f).await;
+        }
         let ended = s.driver.end_session().await;
         let mut procs = self.take_procs(&s.device);
         match s.platform {
@@ -622,8 +1055,34 @@ impl Engine {
         device: Option<&str>,
         raw: bool,
         filter: Option<(Locator, String)>,
+        source: UiSource,
     ) -> Result<Value> {
         let s = self.session(device)?;
+        s.flutter.auto_wait().await;
+        let mut fallback_note = None;
+        if source == UiSource::Flutter {
+            if raw || filter.is_some() {
+                return Err(ToolError::invalid(
+                    "raw and filter_by apply to the native tree; for Flutter use find_elements with \
+                     flutter_key / flutter_type / flutter_text",
+                ));
+            }
+            if s.flutter.connected().await {
+                let mut out = s.flutter.tree().await?;
+                out.push_str(&format!(
+                    "\n(flutter widget tree; rects are global in {}; tap them through find_elements ids or x/y)",
+                    match s.platform {
+                        Platform::Android => "device pixels",
+                        Platform::Ios => "points",
+                    }
+                ));
+                return Ok(Value::String(out));
+            }
+            fallback_note = Some(format!(
+                "\n(flutter source unavailable: {}. Showing the native semantics tree.)",
+                s.flutter.reason().await
+            ));
+        }
         let mut xml = s.driver.source().await?;
         if raw {
             return Ok(Value::String(xml));
@@ -651,6 +1110,9 @@ impl Engine {
         } else if retried {
             out.push_str("\n(note: the first read was empty; this is a re-fetch after the semantics bridge warmed up)");
         }
+        if let Some(n) = fallback_note {
+            out.push_str(&n);
+        }
         Ok(Value::String(out))
     }
 
@@ -663,6 +1125,31 @@ impl Engine {
         limit: usize,
     ) -> Result<Value> {
         let s = self.session(device)?;
+        s.flutter.auto_wait().await;
+        let mut fallback = None;
+        let by = match by.flutter() {
+            Some(f) if s.flutter.connected().await => {
+                return s.flutter.find(f, value, limit).await;
+            }
+            Some(_) => {
+                let reason = s.flutter.reason().await;
+                match by.native_fallback() {
+                    Some(native) => {
+                        fallback =
+                            Some(json!({"source": "native", "locator": native, "reason": reason}));
+                        native
+                    }
+                    None => {
+                        return Err(ToolError::app(
+                            code::UNSUPPORTED,
+                            format!("flutter_type needs the Flutter VM service: {reason}"),
+                        )
+                        .with_hint("Use class / text / id against the native tree."));
+                    }
+                }
+            }
+            None => by,
+        };
         let ids = s.driver.find_elements(by, value).await?;
         let mut elements = Vec::new();
         for id in ids.iter().take(limit) {
@@ -674,7 +1161,11 @@ impl Engine {
                 elements.push(json!({"id": id}));
             }
         }
-        Ok(json!({"count": ids.len(), "elements": elements}))
+        let mut v = json!({"count": ids.len(), "elements": elements});
+        if let Some(f) = fallback {
+            v["fallback"] = f;
+        }
+        Ok(v)
     }
 
     pub async fn get_element(
@@ -684,6 +1175,14 @@ impl Engine {
         attributes: &[String],
     ) -> Result<Value> {
         let s = self.session(device)?;
+        if fl::is_flutter_id(id) {
+            let w = s.flutter.widget(id)?;
+            return Ok(
+                json!({"id": id, "type": w.node.widget_type, "key": w.node.key,
+                "text": w.node.text, "rect": w.node.rect, "attributes": {}, "source": "flutter"}),
+            );
+        }
+        s.flutter.auto_wait().await;
         let text = s.driver.element_text(id).await?;
         let rect = s.driver.element_rect(id).await?;
         let mut attrs = serde_json::Map::new();
@@ -693,9 +1192,28 @@ impl Engine {
         Ok(json!({"id": id, "text": text, "rect": rect, "attributes": attrs}))
     }
 
+    /// Resolves a `flutter:` element target to a coordinate (Tier 1 actions
+    /// always go through the native driver).
+    fn native_target(s: &Session, target: Target) -> Result<Target> {
+        match target {
+            Target::Element(id) if fl::is_flutter_id(&id) => {
+                let (x, y) = s.flutter.widget(&id)?.center()?;
+                Ok(Target::Point(x, y))
+            }
+            t => Ok(t),
+        }
+    }
+
     pub async fn tap(&self, device: Option<&str>, target: Target) -> Result<Value> {
         let s = self.session(device)?;
-        match target {
+        if let Target::Element(id) = &target
+            && fl::is_flutter_id(id)
+            && let Some(f) = s.flutter.widget(id)?.finder
+            && s.flutter.driver_tap(&f).await?
+        {
+            return Ok(json!("ok"));
+        }
+        match Self::native_target(&s, target)? {
             Target::Element(id) => s.driver.click(&id).await?,
             Target::Point(x, y) => s.driver.tap(x, y).await?,
         }
@@ -708,11 +1226,25 @@ impl Engine {
         id: Option<&str>,
         text: &str,
     ) -> Result<Value> {
-        self.session(device)?.driver.type_text(id, text).await?;
+        let s = self.session(device)?;
+        match id {
+            Some(fid) if fl::is_flutter_id(fid) => {
+                // Focus the widget with a native tap, then type into the focus.
+                let (x, y) = s.flutter.widget(fid)?.center()?;
+                s.driver.tap(x, y).await?;
+                s.driver.type_text(None, text).await?;
+            }
+            _ => s.driver.type_text(id, text).await?,
+        }
         Ok(json!("ok"))
     }
 
     pub async fn clear(&self, device: Option<&str>, id: &str) -> Result<Value> {
+        if fl::is_flutter_id(id) {
+            return Err(ToolError::invalid(
+                "clear needs a native element id; find the text field with id / text / class",
+            ));
+        }
         self.session(device)?.driver.clear(id).await?;
         Ok(json!("ok"))
     }
@@ -729,7 +1261,9 @@ impl Engine {
     }
 
     pub async fn long_press(&self, device: Option<&str>, target: Target, ms: u64) -> Result<Value> {
-        self.session(device)?.driver.long_press(target, ms).await?;
+        let s = self.session(device)?;
+        let target = Self::native_target(&s, target)?;
+        s.driver.long_press(target, ms).await?;
         Ok(json!("ok"))
     }
 
@@ -739,21 +1273,103 @@ impl Engine {
     }
 
     pub async fn launch_app(&self, device: Option<&str>, app: &str) -> Result<Value> {
-        self.session(device)?.driver.launch_app(app).await?;
-        Ok(json!("ok"))
+        let s = self.session(device)?;
+        let (launched, captured) =
+            tokio::join!(s.driver.launch_app(app), self.launch_capture(&s, true));
+        launched?;
+        if !self.cfg.flutter.enabled {
+            return Ok(json!("ok"));
+        }
+        self.detect_flutter(&s, Some(app.to_string()), true, captured)
+            .await;
+        Ok(json!({"launched": app, "flutter": s.flutter.status().await}))
     }
 
     pub async fn terminate_app(&self, device: Option<&str>, app: &str) -> Result<Value> {
-        self.session(device)?.driver.terminate_app(app).await?;
+        let s = self.session(device)?;
+        s.driver.terminate_app(app).await?;
+        let _detecting = s.flutter.detect_guard().await;
+        if s.flutter.app().await.as_deref() == Some(app) {
+            let f = s
+                .flutter
+                .set_unavailable(
+                    Some(app.to_string()),
+                    Mode::Unknown,
+                    format!("{app} was terminated"),
+                )
+                .await;
+            self.teardown_flutter_forward(&s, f).await;
+        }
         Ok(json!("ok"))
     }
 
+    /// Foreground app plus `flutter: {available, mode, capabilities}`. A new
+    /// foreground app or a lost VM service connection triggers re-detection.
     pub async fn get_active_app(&self, device: Option<&str>) -> Result<Value> {
-        self.session(device)?.driver.active_app().await
+        let s = self.session(device)?;
+        let mut v = s.driver.active_app().await?;
+        if !self.cfg.flutter.enabled {
+            return Ok(v);
+        }
+        let fg = v["package"]
+            .as_str()
+            .or_else(|| v["bundleId"].as_str())
+            .map(str::to_string);
+        if let Some(fg) = fg
+            && (s.flutter.app().await.as_deref() != Some(fg.as_str()) || s.flutter.lost().await)
+        {
+            self.detect_flutter(&s, Some(fg), false, None).await;
+        }
+        if v.is_object() {
+            v["flutter"] = s.flutter.status().await;
+        }
+        Ok(v)
     }
 
     pub async fn screenshot(&self, device: Option<&str>) -> Result<String> {
-        self.session(device)?.driver.screenshot().await
+        let s = self.session(device)?;
+        s.flutter.auto_wait().await;
+        s.driver.screenshot().await
+    }
+
+    /// Waits until the UI settles: no `Flutter.Frame` for `quiet` when the
+    /// VM service is connected, else two identical native page sources
+    /// `quiet` apart.
+    pub async fn wait_for_idle(
+        &self,
+        device: Option<&str>,
+        quiet: Option<u64>,
+        timeout: Option<u64>,
+    ) -> Result<Value> {
+        let s = self.session(device)?;
+        let quiet = Duration::from_millis(quiet.unwrap_or(self.cfg.flutter.idle_quiet_ms));
+        let timeout = Duration::from_millis(timeout.unwrap_or(self.cfg.flutter.idle_timeout_ms));
+        if let Some(v) = s.flutter.wait_for_idle(quiet, timeout).await? {
+            return Ok(v);
+        }
+        let start = std::time::Instant::now();
+        let mut prev = s.driver.source().await?;
+        let mut polls = 0u64;
+        loop {
+            if start.elapsed() >= timeout {
+                return Ok(
+                    json!({"idle": false, "source": "native_tree_settle", "polls": polls,
+                    "waited_ms": start.elapsed().as_millis() as u64,
+                    "reason": s.flutter.reason().await}),
+                );
+            }
+            tokio::time::sleep(quiet).await;
+            let cur = s.driver.source().await?;
+            polls += 1;
+            if cur == prev {
+                return Ok(
+                    json!({"idle": true, "source": "native_tree_settle", "polls": polls,
+                    "waited_ms": start.elapsed().as_millis() as u64,
+                    "reason": s.flutter.reason().await}),
+                );
+            }
+            prev = cur;
+        }
     }
 
     /// The unlocker for a device: its session's, or an ad-hoc one (Android via
@@ -827,6 +1443,7 @@ mod tests {
     fn test_cfg() -> Config {
         let mut cfg = Config::default();
         cfg.lease.state_dir = Some(crate::lease::tests::temp_dir());
+        cfg.flutter.discovery_timeout_ms = 300;
         cfg
     }
 
@@ -911,13 +1528,21 @@ mod tests {
             .with_priority(2)
             .mount(&server)
             .await;
-        let tree = e.get_ui_tree(None, false, None).await.unwrap();
+        let tree = e
+            .get_ui_tree(None, false, None, UiSource::Native)
+            .await
+            .unwrap();
         let tree = tree.as_str().unwrap();
         assert!(tree.contains("View label=\"Hello\" id=title"), "{tree}");
         assert!(tree.contains("re-fetch"), "{tree}");
 
         let filtered = e
-            .get_ui_tree(Some("emu-1"), false, Some((Locator::Id, "title".into())))
+            .get_ui_tree(
+                Some("emu-1"),
+                false,
+                Some((Locator::Id, "title".into())),
+                UiSource::Native,
+            )
             .await
             .unwrap();
         assert_eq!(filtered["matches"], 1);
@@ -929,7 +1554,10 @@ mod tests {
                 .lines()
                 .contains(&format!("adb -s emu-1 forward --remove tcp:{port}"))
         );
-        let err = e.get_ui_tree(None, false, None).await.unwrap_err();
+        let err = e
+            .get_ui_tree(None, false, None, UiSource::Native)
+            .await
+            .unwrap_err();
         assert_eq!(err.code, code::NO_SESSION);
     }
 
@@ -1148,6 +1776,601 @@ mod tests {
             .unwrap_err();
         assert!(err.is_transport());
         assert_eq!(e.android_ports.get("emu-1"), None);
+    }
+
+    /// adb for a Flutter app `dev.aat.sample` (pid 4242) whose logcat is `log`.
+    fn flutter_runner(log: &'static str) -> FakeRunner {
+        FakeRunner::new(move |c| {
+            let has = |a: &str| c.args.iter().any(|x| x == a);
+            Ok(if c.args.first().map(String::as_str) == Some("devices") {
+                Output::ok("List of devices attached\nemu-1\tdevice model:Pixel\n")
+            } else if has("pidof") {
+                Output::ok("4242\n")
+            } else if has("logcat") {
+                Output::ok(log)
+            } else if has("density") {
+                Output::ok("Physical density: 320\n")
+            } else if has("window") {
+                Output::ok(
+                    "  mCurrentFocus=Window{1 u0 dev.aat.sample/dev.aat.sample.MainActivity}\n",
+                )
+            } else {
+                Output::ok("")
+            })
+        })
+    }
+
+    fn flutter_engine(runner: &FakeRunner, vm_port: u16) -> Engine {
+        let mut cfg = test_cfg();
+        cfg.flutter.port_range = [vm_port, vm_port];
+        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        e.poll = Duration::from_millis(5);
+        e.tree_retry_delay = Duration::ZERO;
+        e
+    }
+
+    const DEBUG_LOGCAT: &str = "\
+12-17 21:59:32.942  4242  4250 D nativeloader: Load /data/app/x/base.apk!/lib/arm64-v8a/libflutter.so: ok
+12-17 21:59:33.300  4242  4251 I flutter : The Dart VM service is listening on http://127.0.0.1:38415/Xy_9-AbC=/
+";
+
+    const RELEASE_LOGCAT: &str = "\
+12-17 21:59:32.942  4242  4250 D nativeloader: Load /data/app/x/base.apk!/lib/arm64-v8a/libflutter.so: ok
+12-17 21:59:33.887  4242  4242 I flutter : ble state powered
+";
+
+    #[tokio::test]
+    async fn android_flutter_debug_app_end_to_end() {
+        use crate::flutter::vm::mock::MockVm;
+        let vm = MockVm::start(crate::flutter::tests::debug_app(&[])).await;
+        let vm_port = vm.port;
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let runner = flutter_runner(DEBUG_LOGCAT);
+        let e = flutter_engine(&runner, vm_port);
+        let v = e
+            .start_session(
+                None,
+                None,
+                None,
+                Some("dev.aat.sample".into()),
+                Some(server.address().port()),
+                true,
+            )
+            .await
+            .unwrap();
+        // Detected from logcat, forwarded through a leased host port.
+        assert_eq!(v["flutter"]["available"], true, "{v}");
+        assert_eq!(v["flutter"]["mode"], "debug");
+        assert!(
+            runner
+                .lines()
+                .contains(&format!("adb -s emu-1 forward tcp:{vm_port} tcp:38415")),
+            "{:?}",
+            runner.lines()
+        );
+        assert!(
+            runner
+                .lines()
+                .iter()
+                .any(|l| l.contains("logcat -d -v threadtime --pid 4242"))
+        );
+        assert!(e.leases.port_holder(vm_port).is_some(), "VM port is leased");
+        // The VM service auth token is a secret: never reported back.
+        assert!(!v.to_string().contains("Xy_9-AbC"), "{v}");
+
+        // Widget tree, scaled by the density (320 dpi = 2x).
+        let t = e
+            .get_ui_tree(None, false, None, UiSource::Flutter)
+            .await
+            .unwrap();
+        assert!(
+            t.as_str()
+                .unwrap()
+                .contains("ElevatedButton key=increment [284,372 234x96]"),
+            "{t}"
+        );
+
+        // Find by key, tap through the native driver at the rect's center.
+        let f = e
+            .find_elements(None, Locator::FlutterKey, "increment", true, 20)
+            .await
+            .unwrap();
+        let id = f["elements"][0]["id"].as_str().unwrap().to_string();
+        Mock::given(method("POST"))
+            .and(path("/session/S/actions"))
+            .and(wiremock::matchers::body_string_contains("\"x\":401"))
+            .and(wiremock::matchers::body_string_contains("\"y\":420"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": null})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        e.tap(None, Target::Element(id.clone())).await.unwrap();
+        let g = e.get_element(None, &id, &[]).await.unwrap();
+        assert_eq!(g["key"], "increment");
+
+        // get_active_app reports the same app and status without re-detecting.
+        let a = e.get_active_app(None).await.unwrap();
+        assert_eq!(a["package"], "dev.aat.sample");
+        assert_eq!(a["flutter"]["available"], true);
+        assert!(!a.to_string().contains("Xy_9-AbC"), "{a}");
+
+        // Hot restart / app kill drops the VM service; get_active_app notices
+        // and reconnects (fresh forward on the same leased port).
+        vm.drop_connections();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(e.session(None).unwrap().flutter.lost().await);
+        let forwards = |r: &FakeRunner| {
+            r.lines()
+                .iter()
+                .filter(|l| l.ends_with(&format!("forward tcp:{vm_port} tcp:38415")))
+                .count()
+        };
+        assert_eq!(forwards(&runner), 1);
+        let a = e.get_active_app(None).await.unwrap();
+        assert_eq!(a["flutter"]["available"], true, "{a}");
+        assert_eq!(forwards(&runner), 2);
+
+        e.end_session(None, false).await.unwrap();
+        assert!(
+            runner
+                .lines()
+                .contains(&format!("adb -s emu-1 forward --remove tcp:{vm_port}"))
+        );
+        assert!(
+            e.leases.port_holder(vm_port).is_none(),
+            "VM port lease released"
+        );
+    }
+
+    #[tokio::test]
+    async fn android_slow_cold_start_is_not_reported_as_not_flutter() {
+        use crate::flutter::vm::mock::MockVm;
+        let vm = MockVm::start(crate::flutter::tests::debug_app(&[])).await;
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        // The process shows up after 1.1 s and loads the engine 0.4 s later.
+        let t0 = std::time::Instant::now();
+        let runner = FakeRunner::new(move |c| {
+            let has = |a: &str| c.args.iter().any(|x| x == a);
+            let t = t0.elapsed();
+            Ok(if c.args.first().map(String::as_str) == Some("devices") {
+                Output::ok("List of devices attached\nemu-1\tdevice model:Pixel\n")
+            } else if has("pidof") {
+                Output::ok(if t < Duration::from_millis(1100) {
+                    ""
+                } else {
+                    "4242\n"
+                })
+            } else if has("logcat") {
+                Output::ok(if t < Duration::from_millis(1500) {
+                    ""
+                } else {
+                    DEBUG_LOGCAT
+                })
+            } else {
+                Output::ok("")
+            })
+        });
+        let mut cfg = test_cfg();
+        cfg.flutter.port_range = [vm.port, vm.port];
+        cfg.flutter.discovery_timeout_ms = 4000;
+        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        e.poll = Duration::from_millis(5);
+        let v = e
+            .start_session(
+                None,
+                None,
+                None,
+                Some("dev.aat.sample".into()),
+                Some(server.address().port()),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["flutter"]["mode"], "debug", "{v}");
+        e.end_session(None, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_detections_do_not_leak_forwards() {
+        use crate::flutter::vm::mock::MockVm;
+        let vm = MockVm::start(crate::flutter::tests::debug_app(&[])).await;
+        let vm_port = vm.port;
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let runner = flutter_runner(DEBUG_LOGCAT);
+        let e = flutter_engine(&runner, vm_port);
+        e.start_session(
+            None,
+            None,
+            None,
+            Some("dev.aat.sample".into()),
+            Some(server.address().port()),
+            true,
+        )
+        .await
+        .unwrap();
+        let (a, b, c) = tokio::join!(
+            e.launch_app(None, "dev.aat.sample"),
+            e.launch_app(None, "dev.aat.sample"),
+            e.launch_app(None, "dev.aat.sample"),
+        );
+        for r in [a, b, c] {
+            assert_eq!(r.unwrap()["flutter"]["available"], true);
+        }
+        assert!(e.session(None).unwrap().flutter.connected().await);
+        assert!(
+            e.leases.port_holder(vm_port).is_some(),
+            "the live forward keeps its port lease"
+        );
+        // The last forward set up is the live one (not removed afterwards).
+        let lines = runner.lines();
+        let last_fwd = lines
+            .iter()
+            .rposition(|l| l.ends_with("tcp:38415"))
+            .unwrap();
+        assert!(
+            !lines[last_fwd..]
+                .iter()
+                .any(|l| l.contains("forward --remove")),
+            "{lines:?}"
+        );
+        e.end_session(None, false).await.unwrap();
+        // Every forward that was set up was torn down again, and the VM
+        // service port lease is free.
+        let count = |suffix: &str| {
+            runner
+                .lines()
+                .iter()
+                .filter(|l| l.ends_with(suffix))
+                .count()
+        };
+        assert_eq!(
+            count(&format!("forward tcp:{vm_port} tcp:38415")),
+            count(&format!("forward --remove tcp:{vm_port}")),
+            "{:?}",
+            runner.lines()
+        );
+        assert_eq!(count(&format!("forward tcp:{vm_port} tcp:38415")), 4);
+        assert!(e.leases.port_holder(vm_port).is_none());
+    }
+
+    #[tokio::test]
+    async fn android_flutter_release_app_falls_back_to_native() {
+        let server = helper().await;
+        Mock::given(method("GET"))
+            .and(path("/session/S/source"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value":
+                r#"<hierarchy><android.view.View class="android.view.View" resource-id="login" content-desc="Log in" text="" bounds="[0,0][10,10]"/></hierarchy>"#})))
+            .mount(&server)
+            .await;
+        expect(
+            &server,
+            "POST",
+            "/session/S/elements",
+            None,
+            json!([{"ELEMENT": "n1"}]),
+        )
+        .await;
+        let runner = flutter_runner(RELEASE_LOGCAT);
+        let e = flutter_engine(&runner, 9);
+        let v = e
+            .start_session(
+                None,
+                None,
+                None,
+                Some("dev.aat.sample".into()),
+                Some(server.address().port()),
+                true,
+            )
+            .await
+            .unwrap();
+        let fl = &v["flutter"];
+        assert_eq!(fl["available"], false, "{v}");
+        assert_eq!(fl["mode"], "release");
+        assert_eq!(fl["capabilities"]["fallback"], "native_semantics");
+        assert!(
+            fl["capabilities"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("release build")
+        );
+        assert!(!runner.lines().iter().any(|l| l.contains("forward tcp:9 ")));
+
+        // No errors: the flutter source and finders fall back to native.
+        let t = e
+            .get_ui_tree(None, false, None, UiSource::Flutter)
+            .await
+            .unwrap();
+        let t = t.as_str().unwrap();
+        assert!(t.contains("View label=\"Log in\" id=login"), "{t}");
+        assert!(t.contains("flutter source unavailable"), "{t}");
+        let f = e
+            .find_elements(None, Locator::FlutterKey, "login", false, 5)
+            .await
+            .unwrap();
+        assert_eq!(f["count"], 1);
+        assert_eq!(f["fallback"]["source"], "native");
+        assert_eq!(f["fallback"]["locator"], "id");
+        let err = e
+            .find_elements(None, Locator::FlutterType, "ElevatedButton", false, 5)
+            .await
+            .unwrap_err();
+        assert_eq!((err.is_transport(), err.code), (false, code::UNSUPPORTED));
+        // wait_for_idle settles on the native tree.
+        let w = e.wait_for_idle(None, Some(5), Some(2000)).await.unwrap();
+        assert_eq!(
+            (w["idle"].clone(), w["source"].clone()),
+            (json!(true), json!("native_tree_settle"))
+        );
+    }
+
+    #[tokio::test]
+    async fn ios_device_reads_syslog_during_launch_and_forwards() {
+        use crate::flutter::vm::mock::MockVm;
+        let vm = MockVm::start(crate::flutter::tests::debug_app(&[])).await;
+        let vm_port = vm.port;
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        Mock::given(method("GET"))
+            .and(path("/wda/activeAppInfo"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"value": {"bundleId": "dev.aat.sample", "pid": 812}})),
+            )
+            .mount(&server)
+            .await;
+        let runner = FakeRunner::new(|c| {
+            Ok(if c.program == "idevicesyslog" {
+                assert!(c.capture.is_some(), "syslog is streamed");
+                Output::ok(
+                    "Dec 17 21:56:25 Runner(Flutter)[812] <Notice>: flutter: The Dart VM service is listening on http://127.0.0.1:50123/tok3n=/\n",
+                )
+            } else {
+                Output::ok("")
+            })
+        });
+        let mut cfg = test_cfg();
+        cfg.flutter.port_range = [vm_port, vm_port];
+        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        e.poll = Duration::from_millis(5);
+        e.forward_grace = Duration::from_millis(20);
+        let v = e
+            .start_session(
+                Some("UDID-1".into()),
+                Some(Platform::Ios),
+                None,
+                Some("dev.aat.sample".into()),
+                Some(server.address().port()),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["flutter"]["available"], true, "{v}");
+        assert!(
+            runner.lines().contains(
+                &"idevicesyslog -u UDID-1 -m Dart VM service is listening on".to_string()
+            )
+        );
+        // The VM service port is forwarded with the configured forwarder.
+        assert!(
+            runner
+                .spawn_lines()
+                .contains(&format!("iproxy {vm_port}:50123 -u UDID-1")),
+            "{:?}",
+            runner.spawn_lines()
+        );
+        // Points on iOS: no scaling.
+        let t = e
+            .get_ui_tree(None, false, None, UiSource::Flutter)
+            .await
+            .unwrap();
+        assert!(t.as_str().unwrap().contains("[142,186 117x48]"), "{t}");
+        e.end_session(None, false).await.unwrap();
+        // WDA forwarder and VM service forwarder both killed.
+        assert_eq!(runner.killed.lock().unwrap().len(), 2);
+        assert!(e.leases.port_holder(vm_port).is_none());
+    }
+
+    /// An iOS simulator engine whose foreground app (per WebDriverAgent) is
+    /// `fg`, whose app containers are `container`, and whose log is `log`.
+    async fn sim_engine(
+        server: &MockServer,
+        fg: Value,
+        container: String,
+        log: String,
+    ) -> (Engine, FakeRunner) {
+        Mock::given(method("GET"))
+            .and(path("/wda/activeAppInfo"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": fg})))
+            .mount(server)
+            .await;
+        let runner = FakeRunner::new(move |c| {
+            let has = |a: &str| c.args.iter().any(|x| x == a);
+            Ok(if has("get_app_container") {
+                Output::ok(&container)
+            } else if has("launchctl") {
+                Output::ok(
+                    "PID\tStatus\tLabel\n\
+                     23113\t0\tUIKitApplication:dev.aat.other[aa][rb-legacy]\n\
+                     23200\t0\tUIKitApplication:dev.aat.sample[bb][rb-legacy]\n",
+                )
+            } else if has("show") {
+                Output::ok(&log)
+            } else {
+                Output::ok("")
+            })
+        });
+        let mut cfg = test_cfg();
+        cfg.ios.forward_command = Vec::new();
+        cfg.ios.wda_device_port = server.address().port();
+        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| false));
+        e.poll = Duration::from_millis(5);
+        e.forward_grace = Duration::from_millis(20);
+        (e, runner)
+    }
+
+    #[tokio::test]
+    async fn ios_simulator_picks_the_uri_of_the_app_under_test() {
+        use crate::flutter::vm::mock::MockVm;
+        let vm = MockVm::start(crate::flutter::tests::debug_app(&[])).await;
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let bundle = crate::lease::tests::temp_dir();
+        std::fs::create_dir_all(bundle.join("Frameworks/Flutter.framework")).unwrap();
+        // Another Flutter app printed its URI last; it must not be taken.
+        let log = format!(
+            "Timestamp               Ty Process[PID:TID]\n\
+             2026-12-17 21:56:25.953 Df Runner[23200:8bcde1] (Flutter) flutter: The Dart VM service is listening on http://127.0.0.1:{}/tok=/\n\
+             2026-12-17 21:56:30.001 Df Runner[23113:8bcde2] (Flutter) flutter: The Dart VM service is listening on http://127.0.0.1:1/other=/\n",
+            vm.port
+        );
+        // WebDriverAgent still reports SpringBoard: the pid comes from launchctl.
+        let (e, runner) = sim_engine(
+            &server,
+            json!({"bundleId": "com.apple.springboard", "pid": 50}),
+            bundle.display().to_string(),
+            log,
+        )
+        .await;
+        let v = e
+            .start_session(
+                Some("SIM-1".into()),
+                Some(Platform::Ios),
+                None,
+                Some("dev.aat.sample".into()),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["flutter"]["available"], true, "{v}");
+        assert_eq!(v["flutter"]["app"], "dev.aat.sample");
+        assert!(
+            runner
+                .lines()
+                .iter()
+                .any(|l| l.contains("simctl spawn SIM-1 launchctl list")),
+            "{:?}",
+            runner.lines()
+        );
+        assert!(
+            runner.spawn_lines().is_empty(),
+            "simulators need no forward"
+        );
+        e.end_session(None, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ios_simulator_skips_apps_without_flutter_framework() {
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let bundle = crate::lease::tests::temp_dir();
+        let (e, runner) = sim_engine(
+            &server,
+            json!({"bundleId": "dev.aat.sample", "pid": 23200}),
+            bundle.display().to_string(),
+            String::new(),
+        )
+        .await;
+        let v = e
+            .start_session(
+                Some("SIM-1".into()),
+                Some(Platform::Ios),
+                None,
+                Some("dev.aat.sample".into()),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["flutter"]["mode"], "not_flutter", "{v}");
+        assert!(!runner.lines().iter().any(|l| l.contains("log show")));
+        e.end_session(None, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ios_simulator_without_a_pid_does_not_guess() {
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let bundle = crate::lease::tests::temp_dir();
+        std::fs::create_dir_all(bundle.join("Frameworks/Flutter.framework")).unwrap();
+        let log = "2026-12-17 21:56:30.001 Df Runner[23113:8bcde2] (Flutter) flutter: \
+                   The Dart VM service is listening on http://127.0.0.1:1/other=/\n"
+            .to_string();
+        let (e, _) = sim_engine(
+            &server,
+            json!({"bundleId": "com.apple.springboard", "pid": 50}),
+            bundle.display().to_string(),
+            log,
+        )
+        .await;
+        let v = e
+            .start_session(
+                Some("SIM-1".into()),
+                Some(Platform::Ios),
+                None,
+                Some("dev.aat.unlaunched".into()),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let fl = &v["flutter"];
+        assert_eq!(fl["available"], false, "{v}");
+        assert!(
+            fl["capabilities"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("no pid"),
+            "{fl}"
+        );
+        e.end_session(None, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ios_device_without_launch_explains_how_to_detect() {
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        Mock::given(method("GET"))
+            .and(path("/wda/activeAppInfo"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"value": {"bundleId": "ing.bettersign.BetterSign_Reference", "pid": 77}}),
+            ))
+            .mount(&server)
+            .await;
+        let runner = FakeRunner::default();
+        let mut e = engine(runner.clone());
+        e.forward_grace = Duration::from_millis(20);
+        let v = e
+            .start_session(
+                Some("UDID-1".into()),
+                Some(Platform::Ios),
+                None,
+                None,
+                Some(server.address().port()),
+                true,
+            )
+            .await
+            .unwrap();
+        let fl = &v["flutter"];
+        assert_eq!(fl["available"], false);
+        assert_eq!(fl["app"], "ing.bettersign.BetterSign_Reference");
+        assert!(
+            fl["capabilities"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("launch_app"),
+            "{fl}"
+        );
+        assert!(
+            !runner
+                .lines()
+                .iter()
+                .any(|l| l.starts_with("idevicesyslog"))
+        );
+        e.end_session(None, false).await.unwrap();
     }
 
     fn two_device_runner() -> FakeRunner {

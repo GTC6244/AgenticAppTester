@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::driver::{Locator, Platform, Target};
-use crate::engine::Engine;
+use crate::engine::{Engine, UiSource};
 use crate::error::{Result, ToolError};
 
 type ToolResult = std::result::Result<CallToolResult, ErrorData>;
@@ -90,6 +90,19 @@ pub struct UiTreeArgs {
     /// Only return nodes matching this locator (id, accessibility_id, text, class).
     pub filter_by: Option<Locator>,
     pub filter_value: Option<String>,
+    /// native (default): UiA2 helper / WebDriverAgent tree. flutter: widget tree from the
+    /// Flutter VM service (debug builds: types, keys, text, global rects);
+    /// falls back to native with a note when unavailable.
+    pub source: Option<UiSource>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WaitIdleArgs {
+    pub device: Option<String>,
+    /// Quiet period that counts as idle (default flutter.idle_quiet_ms, 500).
+    pub quiet_ms: Option<u64>,
+    /// Give up after this long and report idle=false (default 10000).
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -97,7 +110,10 @@ pub struct FindArgs {
     pub device: Option<String>,
     /// id (resource-id / accessibility identifier, incl. Flutter Semantics identifier),
     /// accessibility_id (content-desc / label), text, class, xpath,
-    /// predicate (iOS), class_chain (iOS), uiselector (Android).
+    /// predicate (iOS), class_chain (iOS), uiselector (Android);
+    /// flutter_key (ValueKey('x') -> x), flutter_type (e.g. ElevatedButton),
+    /// flutter_text: resolved against the Flutter widget tree (debug builds;
+    /// flutter_key / flutter_text fall back to id / text otherwise).
     pub by: Locator,
     pub value: String,
     /// Also fetch text and rect for each match (default true).
@@ -269,7 +285,9 @@ impl AppTesterServer {
         description = "Read the current UI as a compact annotated outline: one line per meaningful node with \
                        class, \"text\", label= (content-desc / accessibility label), id= (resource-id / \
                        accessibility identifier), value=, [x,y wxh] and {flags}. Use filter_by/filter_value to \
-                       return only matching nodes, raw=true for the XML source."
+                       return only matching nodes, raw=true for the XML source. source=\"flutter\" returns the \
+                       Flutter widget tree instead (type, key=, \"text\", global [x,y wxh]) when the app is a \
+                       debug build with a reachable Dart VM service."
     )]
     async fn get_ui_tree(&self, Parameters(a): Parameters<UiTreeArgs>) -> ToolResult {
         let filter = match (a.filter_by, a.filter_value) {
@@ -283,7 +301,12 @@ impl AppTesterServer {
         };
         Ok(to_result(
             self.engine
-                .get_ui_tree(a.device.as_deref(), a.raw.unwrap_or(false), filter)
+                .get_ui_tree(
+                    a.device.as_deref(),
+                    a.raw.unwrap_or(false),
+                    filter,
+                    a.source.unwrap_or_default(),
+                )
                 .await,
         ))
     }
@@ -399,7 +422,24 @@ impl AppTesterServer {
         ))
     }
 
-    #[tool(description = "Report the foreground app (Android package/activity, iOS bundleId/pid).")]
+    #[tool(
+        description = "Wait until the UI settles. With a Flutter VM service: no Flutter.Frame event for quiet_ms \
+                       (plus ext.flutter.driver waitUntilNoTransientCallbacks when Tier 2 is enabled). \
+                       Otherwise: two identical native page sources quiet_ms apart. Returns idle=false on timeout."
+    )]
+    async fn wait_for_idle(&self, Parameters(a): Parameters<WaitIdleArgs>) -> ToolResult {
+        Ok(to_result(
+            self.engine
+                .wait_for_idle(a.device.as_deref(), a.quiet_ms, a.timeout_ms)
+                .await,
+        ))
+    }
+
+    #[tool(
+        description = "Report the foreground app (Android package/activity, iOS bundleId/pid) and \
+                       flutter: {available, mode, capabilities} (re-detects the Flutter VM service when the \
+                       foreground app changed or the connection was lost)."
+    )]
     async fn get_active_app(&self, Parameters(a): Parameters<DeviceArg>) -> ToolResult {
         Ok(to_result(
             self.engine.get_active_app(a.device.as_deref()).await,
@@ -445,7 +485,10 @@ Element IDs are ephemeral: after any UI change, re-query instead of reusing old 
 error.kind: 'transport' (port forward / helper / adb / keyboard plumbing broke: end_session + start_session) or \
 'app' (element missing or stale, app crashed, wrong PIN, bad arguments: re-read the UI). If the device is locked, \
 call unlock_device. screenshot is a fallback only. Devices are leased per server process: \
-start_session fails with code device_busy while another agent uses the device; pick another one or wait.";
+start_session fails with code device_busy while another agent uses the device; pick another one or wait. \
+Flutter debug builds: start_session / get_active_app report flutter.available; then get_ui_tree \
+source=flutter, find_elements by flutter_key / flutter_type / flutter_text, and wait_for_idle before reading. \
+Taps on flutter: element IDs go through the native driver at the widget's rect.";
 
 #[tool_handler]
 impl ServerHandler for AppTesterServer {
@@ -547,6 +590,7 @@ mod tests {
             "unlock_device",
             "lock_device",
             "screenshot",
+            "wait_for_idle",
         ] {
             assert!(names.contains(&t.to_string()), "missing {t}");
         }

@@ -19,6 +19,8 @@ agent ──MCP/stdio──▶ agentic-app-tester
                        ├─ driver      DeviceDriver trait: AndroidUiA2Driver, IosWdaDriver
                        ├─ uitree      XML page source ─▶ compact annotated outline
                        ├─ unlock      PinUnlocker trait: AdbPinUnlocker, Esp32PinUnlocker (bt-kbd)
+                       ├─ flutter     optional: Dart VM service (debug builds) ─▶ widget tree, keys, frame idle
+                       │                Android: 127.0.0.1:83xx ─adb forward─▶ device:<VM service port>
                        └─ mcp         tool definitions
                                          │
                        helper ─▶ UiAutomator / XCUITest ─▶ app under test (AUT)
@@ -33,7 +35,8 @@ agent ──MCP/stdio──▶ agentic-app-tester
 | `driver` | `src/driver/` | `DeviceDriver` trait and the route mapping for UiA2 and WDA. |
 | `uitree` | `src/uitree.rs` | Parses UiA2/WDA XML into a compact outline; local filtering. |
 | `unlock` | `src/unlock/` | `PinUnlocker` trait; adb key-event sequence and ESP32 keyboard. |
-| `engine` | `src/engine.rs` | One session per device: device lease, port, helper client, driver, unlocker. |
+| `flutter` | `src/flutter/` | Optional Flutter layer: VM service URI discovery (logcat / syslog), WebSocket JSON-RPC client, inspector widget tree, `flutter_*` finders, frame-based idle waits. See [Flutter apps](#flutter-apps). |
+| `engine` | `src/engine.rs` | One session per device: device lease, port, helper client, driver, unlocker, Flutter context. |
 | `mcp` | `src/mcp.rs` | rmcp tool router; shapes results and errors. |
 
 ## Setup
@@ -199,6 +202,20 @@ wake = "key_space"               # or "wda_unlock"
 # state_dir = "/path"            # default: see "Concurrent agents" below
 timeout_secs = 0                 # how long start_session waits for a busy device
 
+[flutter]                        # see "Flutter apps" below
+enabled = true                   # look for a Dart VM service at session start / launch_app
+port_range = [8300, 8399]        # host ports for VM service forwards (leased like the others)
+discovery_timeout_ms = 4000      # how long to watch the log for the VM service URI after a launch
+rpc_timeout_ms = 10000
+auto_wait_for_idle = false       # true: wait_for_idle before get_ui_tree / find_elements / get_element / screenshot
+idle_quiet_ms = 500              # no Flutter.Frame for this long = idle
+idle_timeout_ms = 10000
+driver_extension = false         # Tier 2: use ext.flutter.driver (needs enableFlutterDriverExtension())
+max_rect_nodes = 300             # widgets per tree read that get a global rect
+ios_device_log_command = ["idevicesyslog", "-u", "{udid}", "-m", "Dart VM service is listening on"]
+ios_simulator_log_command = ["xcrun", "simctl", "spawn", "{udid}", "log", "show", "--last", "15m",
+  "--style", "compact", "--predicate", "eventMessage CONTAINS \"Dart VM service is listening on\""]
+
 [devices."emulator-5554"]
 pin = "1234"                     # optional; never logged
 
@@ -220,11 +237,11 @@ one connected device) exists.
 | Tool | Purpose |
 |---|---|
 | `list_devices` | Lists Android devices from adb (with the installed vs pinned UiA2 helper version) and iOS UDIDs, each with its `lease` (`available`, `leased_by_me`, or `leased_by_other` with pid, session, client and age), plus this server's sessions. Cleans up stale leases first. |
-| `start_session` | `device?`, `platform?`, `model?`, `app_id?`, `port?`, `launch_helper?`. Leases the device, allocates a port, forwards, ensures the helper is up, creates a session, and optionally launches the app. Without `device`, takes the first connected device matching `platform`/`model` that no other agent holds. |
+| `start_session` | `device?`, `platform?`, `model?`, `app_id?`, `port?`, `launch_helper?`. Leases the device, allocates a port, forwards, ensures the helper is up, creates a session, and optionally launches the app. Without `device`, takes the first connected device matching `platform`/`model` that no other agent holds. Reports `flutter: {available, mode, capabilities}`. |
 | `end_session` | `stop_helper?` (default false). Deletes the session, removes its forward and releases the device lease. |
 | `release_device` | `udid`, `force?`. Frees a lease: your own (ends your session), a crashed server's (cleans it up), or, with `force=true`, a live but stuck server's (terminates that server process). |
-| `get_ui_tree` | Compact annotated outline. `raw=true` returns the XML; `filter_by`/`filter_value` return only matching nodes. |
-| `find_elements` | `by` (`id`, `accessibility_id`, `text`, `class`, `xpath`, `predicate`/`class_chain` on iOS, `uiselector` on Android) and `value`. Returns element IDs with text and rect. |
+| `get_ui_tree` | Compact annotated outline. `raw=true` returns the XML; `filter_by`/`filter_value` return only matching nodes. `source: "flutter"` returns the Flutter widget tree instead (debug builds; falls back to native with a note). |
+| `find_elements` | `by` (`id`, `accessibility_id`, `text`, `class`, `xpath`, `predicate`/`class_chain` on iOS, `uiselector` on Android; `flutter_key`, `flutter_type`, `flutter_text` against the Flutter widget tree) and `value`. Returns element IDs with text and rect. |
 | `get_element` | `element_id`, `attributes?`. Returns text, rect and the requested attributes. |
 | `tap` | `element_id`, or `x` and `y`. |
 | `type_text` | `text`, `element_id?` (without it, types into the focused element). |
@@ -233,7 +250,8 @@ one connected device) exists.
 | `long_press` | `element_id`, or `x` and `y`; `duration_ms?`. |
 | `press_key` | `back` (Android only), `home`, `enter`, `delete`, `tab`, `space`, `volume_up`/`volume_down`, `menu`, `app_switch`, or `keycode:<n>` (Android). |
 | `launch_app` / `terminate_app` | `app_id`: an Android package (or `package/activity`; letters, digits, `_` and `.` only, because it goes through `adb shell`) or an iOS bundle id. |
-| `get_active_app` | Returns the foreground app. |
+| `get_active_app` | Returns the foreground app, plus `flutter: {available, mode, capabilities}` (re-detects the VM service when the foreground app changed or the connection dropped). |
+| `wait_for_idle` | `quiet_ms?`, `timeout_ms?`. Flutter VM service: no `Flutter.Frame` for `quiet_ms`. Otherwise: two identical native page sources `quiet_ms` apart. Returns `idle: false` on timeout (not an error). |
 | `is_locked` / `lock_device` | Lock state, and locking the screen. |
 | `unlock_device` | `pin?`, which falls back to the configured PIN. Uses adb on Android and the ESP32 keyboard on iOS. |
 | `screenshot` | PNG. A fallback only. |
@@ -305,8 +323,103 @@ ignored, because records name processes to stop.
 
 ## Flutter apps
 
-Flutter draws its own pixels, so the native tree contains only Flutter's **semantics nodes**. Reads still go
-through the UiA2 helper/WDA, and the app is never modified.
+Flutter draws its own pixels, so the native tree contains only Flutter's **semantics nodes**. That path works
+for every build mode and is always available. For **debug builds** there is an optional Flutter-aware layer on
+top of it, over the Dart VM service. Neither one modifies the app.
+
+### Build-mode matrix
+
+| Approach | App code change | Build mode | What you get |
+|---|---|---|---|
+| Native semantics (UiA2 helper / WebDriverAgent) | none (`Semantics(identifier:)` helps) | any, including release | semantics nodes only |
+| **VM service + inspector (Tier 1, default)** | **none** | **debug** (profile: frame events only) | full widget tree: types, keys, text, global rects; `flutter_*` finders; frame-based `wait_for_idle` |
+| `ext.flutter.driver` (Tier 2, opt-in) | `enableFlutterDriverExtension()` in a test entry point | debug / profile | adds driver waits (`waitUntilNoTransientCallbacks`) and taps by finder |
+| In-app server ([appium-flutter-integration-driver](https://github.com/AppiumTestDistribution/appium-flutter-integration-driver)) | dev dependency + test entry point | debug / profile / release | not supported here |
+
+Only Tier 1 keeps "the app under test is never modified" fully: any debug build exposes a VM service, and
+Flutter registers the widget-inspector extensions on it (in debug mode only). Release builds have no VM service
+at all, and anything Flutter-aware there needs code compiled into the app, which this tool does not do. Tier 2
+needs a test entry point, which is a different build of the app, so it is off unless you set
+`flutter.driver_extension = true`.
+
+### How Tier 1 works
+
+1. **Detection.** When `start_session` (with `app_id`) or `launch_app` starts an app, the server looks for
+   `The Dart VM service is listening on http://127.0.0.1:<port>/<token>/` for that app:
+   - Android: `adb logcat -d --pid <pid of the package>`, polled for up to `discovery_timeout_ms`.
+   - iOS simulator (`ios.forward_command = []`): `flutter.ios_simulator_log_command` (`log show`). Apps without a
+     `Flutter.framework` in their bundle are skipped at once.
+   - iOS device: `flutter.ios_device_log_command` (`idevicesyslog`) is read *while* the app launches, because the
+     line is printed only once. For an app that was already running, call `launch_app` to detect it.
+   `get_active_app` re-detects when the foreground app changed or the connection dropped.
+2. **Forwarding.** The VM service binds to the device's loopback. Android: `adb forward tcp:<host> tcp:<port>`;
+   iOS device: `ios.forward_command` with `{device_port}` = the VM service port. The host port comes from
+   `flutter.port_range` and is leased across server processes like every other port (crash cleanup included).
+   Simulators need no forward.
+3. **Connection.** WebSocket to `ws://127.0.0.1:<host>/<token>/ws`. The server picks the isolate with the
+   `ext.flutter.inspector.*` extensions (the `main` one) and subscribes to the `Extension` stream for
+   `Flutter.Frame` events.
+4. **Tree.** `get_ui_tree { source: "flutter" }` reads `ext.flutter.inspector.getRootWidgetTree` (older
+   engines: `getRootWidgetSummaryTree[WithPreviews]`) and compacts it: widgets with a user key, visible text, or an
+   interactive / landmark type (buttons, fields, list tiles, `Scaffold`, `AppBar`, lists, dialogs…). A button's
+   internals are folded into the button. Global rects come from each widget's render object
+   (`findRenderObject().getTransformTo(null)` plus its size, through VM service `invoke`), in the same units as
+   native taps: device pixels on Android (logical × `wm density`/160), points on iOS.
+
+   ```text
+   Scaffold [0,0 402x874]
+     ListView [0,118 402x756]
+       Text key=counter "Count: 0" [24,142 354x20]
+       ElevatedButton key=increment [142,186 117x48]
+         Text "Increment" [166,200 69x20]
+       ListTile key=0 [0,234 402x56]
+         Text "Row 0" [16,250 362x24]
+     AppBar [0,0 402x118]
+       Text "AAT sample" [146,76 110x28]
+   ```
+5. **Finders.** `find_elements` with `flutter_key` (`ValueKey('login')` → `login`, `ValueKey(3)` → `3`; the raw
+   `[<'login'>]` works too), `flutter_type` (`ElevatedButton`) or `flutter_text` (exact text) searches the whole
+   tree and returns `flutter:<n>:<i>` element IDs with type, key, text and rect. They are ephemeral, like native
+   IDs: any later tree read makes them stale.
+6. **Actions go through the native driver.** `tap` / `long_press` on a `flutter:` ID is a coordinate tap at the
+   center of the widget's rect, via the UiA2 helper / WebDriverAgent. `type_text` taps the widget, then types into the focused
+   field. Tier 1 never injects input through Dart. (With Tier 2 on, a tap on an unambiguous hit uses the driver's
+   `tap` by finder.)
+7. **Idle.** `wait_for_idle` returns once no `Flutter.Frame` event arrived for `quiet_ms` (Tier 2 first runs
+   `waitUntilNoTransientCallbacks`). With `flutter.auto_wait_for_idle = true` it runs before every read.
+
+### Fallback and errors
+
+Release builds, profile builds (no inspector extensions), non-Flutter apps and unreachable VM services all fall
+back **silently** to the native path. `start_session`, `launch_app` and `get_active_app` report why, e.g.:
+
+```json
+"flutter": {"available": false, "mode": "release", "app": "com.example.app",
+  "capabilities": {"widget_tree": false, "finders": [], "frame_events": false, "wait_for_idle": "native_tree_settle",
+    "fallback": "native_semantics", "actions": "native", "driver_extension": false,
+    "reason": "com.example.app runs a Flutter engine but printed no Dart VM service URI: a release build ..."}}
+```
+
+`mode` is `debug`, `profile`, `release`, `not_flutter`, `unknown` or `disabled`. In fallback,
+`get_ui_tree { source: "flutter" }` returns the native tree with a note, `flutter_key` / `flutter_text` run as
+`id` / `text`, and `flutter_type` fails with `unsupported`. A profile build keeps frame events, so
+`wait_for_idle` still uses them.
+
+A dropped VM service connection (hot restart, app killed, forward gone) or a timed-out VM service request is a
+`transport` error (`vm_service_lost`, `vm_service_unreachable`); the next `get_active_app` / `launch_app`
+reconnects. A widget that is not found is an `app` error (`stale_element`, `no_such_element`, `flutter_error`).
+
+Limits: rects assume the Flutter view fills the screen from (0,0) (the default `FlutterActivity` /
+`FlutterViewController`; add-to-app views at an offset are not corrected for). Widgets in the cache extent of a
+list are in the tree with rects outside the screen; scroll before tapping them.
+Rects rely on a few private Flutter fields (`WidgetInspectorService._instance` / `_idToReferenceData`,
+`RenderBox._size`, `Matrix4._m4storage`). If a Flutter release renames them, the tree and finders keep working
+without rects: `capabilities.rects` turns `false`, `capabilities.rects_note` says why, and the tree output ends
+with a `(no rects: …)` note. Tap those widgets through native locators instead.
+
+### Release builds: native semantics
+
+The native tree comes from Flutter's semantics tree and works on every build:
 
 - **Android:** nodes are mostly `android.view.View`, with the label in `content-desc` (sometimes several lines
   joined with `\n`) and an empty `text`. **iOS:** nodes are `XCUIElementTypeOther`, `Button`, `StaticText` and
@@ -315,17 +428,17 @@ through the UiA2 helper/WDA, and the app is never modified.
   UiA2 helper registers as an accessibility (UiAutomation) service, which makes Flutter turn its
   semantics on. On iOS, XCUITest does the same. The first read right after launch can still be empty, so
   `get_ui_tree` re-fetches once when the tree is (nearly) empty, and adds a note if it is still empty.
-- **Stable ids:** add `Semantics(identifier: 'login_button', child: …)` (Flutter 3.19+). It shows up as
-  `resource-id` on Android and `accessibilityIdentifier` (WDA `name`) on iOS. Find it with
+- **Stable ids for release builds:** add `Semantics(identifier: 'login_button', child: …)` (Flutter 3.19+). It
+  shows up as `resource-id` on Android and `accessibilityIdentifier` (WebDriverAgent `name`) on iOS. Find it with
   `find_elements { by: "id", value: "login_button" }` on both platforms. A bare id matches the exact
-  resource-id, or `<pkg>:id/<id>` for native views.
+  resource-id, or `<pkg>:id/<id>` for native views. Using the same string as the widget's `ValueKey` lets one
+  `flutter_key` locator work in debug builds and fall back to the same `id` in release builds.
 - **Labels and text:** `by: "accessibility_id"` matches content-desc on Android, and name or label on iOS.
   `by: "text"` matches `text` or `content-desc` on Android, and label, value or name on iOS. Use `text` when
   you are not sure which one a widget uses.
-- `ValueKey`/`Key` values are **not** exposed to native accessibility. They only show up in Flutter Driver /
-  `integration_test`. To make a keyed widget findable, wrap it in `Semantics(identifier: …)` or give it a
-  `semanticsLabel`/`Tooltip`.
-- **Limits:** widgets without semantics are invisible to this tool, for example `CustomPaint`, canvases, games,
+- `ValueKey`/`Key` values are **not** exposed to native accessibility. To make a keyed widget findable in a
+  release build, wrap it in `Semantics(identifier: …)` or give it a `semanticsLabel`/`Tooltip`.
+- **Limits:** widgets without semantics are invisible to this path, for example `CustomPaint`, canvases, games,
   or anything wrapped in `ExcludeSemantics`. `MergeSemantics` collapses children into one node. Use
   coordinates from a parent node's rect, or `screenshot` as a fallback. Platform views (WebView, maps) show
   their own native nodes.
@@ -340,9 +453,12 @@ cargo fmt --check
 ```
 
 The tests cover the route mapping for both drivers, port allocation, error classification, the adb unlock
-command sequence, the `bt-kbd` invocation, transport setup and teardown, UiA2 helper provisioning (install
-policy, install-failure classification, download, hash check and cache against a mock HTTP server), and
-parsing of Flutter-style trees.
+command sequence, the `bt-kbd` invocation, transport setup and teardown, UiA2 helper provisioning (install policy,
+install-failure classification, download, hash check and cache against a mock HTTP server), and parsing of
+Flutter-style trees.
+The Flutter layer is tested against an in-process mock VM service WebSocket: URI discovery from logcat and
+syslog fixtures, inspector tree compaction, key/type/text finders, global rects, idle detection from
+`Flutter.Frame` events, Tier 2 opt-in, release/profile fallback and lost connections.
 
 ### End-to-end tests
 

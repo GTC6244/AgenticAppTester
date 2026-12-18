@@ -17,6 +17,7 @@ pub struct Config {
     pub android: AndroidConfig,
     pub ios: IosConfig,
     pub lease: LeaseConfig,
+    pub flutter: FlutterConfig,
     /// Per-device settings keyed by adb serial or iOS UDID.
     pub devices: HashMap<String, DeviceConfig>,
 }
@@ -68,6 +69,81 @@ impl Default for AndroidConfig {
             helper_release_url: crate::transport::provision::DEFAULT_RELEASE_URL.into(),
             startup_timeout_secs: 30,
             unlock_step_delay_ms: 300,
+        }
+    }
+}
+
+/// Optional Flutter-aware backend over the Dart VM service (debug builds).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FlutterConfig {
+    /// Look for a Flutter VM service when a session starts / an app launches.
+    pub enabled: bool,
+    /// Inclusive host port range for VM service forwards (real devices).
+    pub port_range: [u16; 2],
+    /// How long to look for the VM service URI in the log after a launch.
+    pub discovery_timeout_ms: u64,
+    /// Timeout of a single VM service request (and of the connect).
+    pub rpc_timeout_ms: u64,
+    /// Run `wait_for_idle` before get_ui_tree / find_elements / get_element /
+    /// screenshot when the VM service is connected.
+    pub auto_wait_for_idle: bool,
+    /// `wait_for_idle`: no `Flutter.Frame` event for this long means idle.
+    pub idle_quiet_ms: u64,
+    /// `wait_for_idle`: give up (idle=false) after this long.
+    pub idle_timeout_ms: u64,
+    /// Tier 2: use `ext.flutter.driver` when the app registers it (needs
+    /// `enableFlutterDriverExtension()` in a test entry point). Off by default.
+    pub driver_extension: bool,
+    /// Widgets whose global rect is resolved per tree read (rects cost a few
+    /// VM service calls each).
+    pub max_rect_nodes: usize,
+    /// iOS device syslog stream, read while the app launches. Placeholders:
+    /// `{udid}`. Used when `ios.forward_command` is non-empty (a real device).
+    pub ios_device_log_command: Vec<String>,
+    /// iOS simulator log snapshot. Placeholders: `{udid}`. Used when
+    /// `ios.forward_command` is empty (simulator: the VM service is already
+    /// on the host's loopback).
+    pub ios_simulator_log_command: Vec<String>,
+}
+
+impl Default for FlutterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port_range: [8300, 8399],
+            discovery_timeout_ms: 4000,
+            rpc_timeout_ms: 10_000,
+            auto_wait_for_idle: false,
+            idle_quiet_ms: 500,
+            idle_timeout_ms: 10_000,
+            driver_extension: false,
+            max_rect_nodes: 300,
+            ios_device_log_command: [
+                "idevicesyslog",
+                "-u",
+                "{udid}",
+                "-m",
+                "Dart VM service is listening on",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ios_simulator_log_command: [
+                "xcrun",
+                "simctl",
+                "spawn",
+                "{udid}",
+                "log",
+                "show",
+                "--last",
+                "15m",
+                "--style",
+                "compact",
+                "--predicate",
+                "eventMessage CONTAINS \"Dart VM service is listening on\"",
+            ]
+            .map(String::from)
+            .to_vec(),
         }
     }
 }
@@ -254,6 +330,10 @@ mod tests {
             [lease]
             state_dir = "/tmp/aat-state"
             timeout_secs = 5
+            [flutter]
+            auto_wait_for_idle = true
+            driver_extension = true
+            port_range = [9300, 9310]
             [devices."emulator-5554"]
             pin = "1234"
             [devices."0000-ABC"]
@@ -270,6 +350,14 @@ mod tests {
         assert_eq!(cfg.ios.wake, IosWake::WdaUnlock);
         assert_eq!(cfg.lease.dir(), PathBuf::from("/tmp/aat-state"));
         assert_eq!(cfg.lease.timeout_secs, 5);
+        assert!(
+            cfg.flutter.enabled && cfg.flutter.auto_wait_for_idle && cfg.flutter.driver_extension
+        );
+        assert_eq!(cfg.flutter.port_range, [9300, 9310]);
+        assert!(
+            !Config::default().flutter.driver_extension,
+            "Tier 2 is opt-in"
+        );
         let d = cfg.device("0000-ABC");
         assert!(d.alphanumeric);
         assert!(!format!("{cfg:?}").contains("1234"));
@@ -280,6 +368,7 @@ mod tests {
     #[test]
     fn rejects_unknown_keys() {
         assert!(Config::parse("[android]\nadbb = \"x\"").is_err());
+        assert!(Config::parse("[flutter]\ndriver = true").is_err());
     }
 
     #[test]
