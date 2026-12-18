@@ -541,7 +541,7 @@ impl Provisioner<'_> {
     async fn install(&self, serial: &str, pkg: &str, apk: &Path) -> Result<()> {
         let apk = apk.to_string_lossy().into_owned();
         let run = self.adb.run(serial, ["install", "-r", "-t", apk.as_str()]);
-        let result = if self.cfg.auto_accept_install_prompts {
+        let (result, seen) = if self.cfg.auto_accept_install_prompts {
             install_prompt::while_installing(
                 run,
                 self.adb,
@@ -552,22 +552,36 @@ impl Provisioner<'_> {
             )
             .await
         } else {
-            run.await
+            (run.await, install_prompt::Seen::default())
+        };
+        let with_seen = |e: ToolError| match &seen.unmatched_buttons {
+            Some(texts) if seen.taps == 0 && e.code == code::HELPER_INSTALL_FAILED => {
+                let hint = format!(
+                    "The install dialog for {pkg} was on screen, but none of its texts {texts:?} is in \
+                     android.install_prompt_buttons, so it was not tapped: add the positive button's text \
+                     (e.g. for this device's language). {}",
+                    e.hint.as_deref().unwrap_or_default()
+                );
+                e.with_hint(hint)
+            }
+            _ => e,
         };
         let out = match result {
             Ok(o) => o,
             Err(e) if e.code == code::COMMAND_TIMED_OUT => {
-                return Err(ToolError::transport(
-                    code::HELPER_INSTALL_FAILED,
-                    format!(
-                        "installing the UiA2 helper ({pkg}) on {serial}: {}",
-                        e.message
+                return Err(with_seen(
+                    ToolError::transport(
+                        code::HELPER_INSTALL_FAILED,
+                        format!(
+                            "installing the UiA2 helper ({pkg}) on {serial}: {}",
+                            e.message
+                        ),
+                    )
+                    .with_hint(
+                        "The install is probably waiting for a confirmation on the device screen \
+                         (MIUI/HyperOS, ColorOS, vivo ask before every adb install). Accept it and \
+                         retry; see the README for the OEM settings that allow adb installs.",
                     ),
-                )
-                .with_hint(
-                    "The install is probably waiting for a confirmation on the device screen \
-                     (MIUI/HyperOS, ColorOS, vivo ask before every adb install). Accept it and \
-                     retry; see the README for the OEM settings that allow adb installs.",
                 ));
             }
             Err(e) => return Err(e),
@@ -576,7 +590,7 @@ impl Provisioner<'_> {
         if out.success() && !text.contains("Failure") {
             return Ok(());
         }
-        Err(classify_install_failure(serial, pkg, &text))
+        Err(with_seen(classify_install_failure(serial, pkg, &text)))
     }
 }
 
@@ -1580,14 +1594,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(st.lock().unwrap().taps.len(), 2);
-        // The first tap comes after the 4th read (3 disabled ones before).
+        // The first tap comes after the 5th read: 3 disabled ones, then two
+        // that agree on the enabled button.
         let lines = r.lines();
         let first_tap = lines.iter().position(|l| l.contains("input tap")).unwrap();
         let reads = lines[..first_tap]
             .iter()
             .filter(|l| l.contains("uiautomator dump"))
             .count();
-        assert_eq!(reads, 4, "{lines:?}");
+        assert_eq!(reads, 5, "{lines:?}");
     }
 
     #[tokio::test]
@@ -1632,6 +1647,58 @@ mod tests {
         assert_eq!(e.code, code::HELPER_INSTALL_FAILED);
         assert!(e.hint.unwrap().contains("no PIN"));
         assert!(st.lock().unwrap().locked);
+    }
+
+    #[tokio::test]
+    async fn unlocked_device_with_a_pin_gets_no_pin_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, st) = prompting(miui, 50, false);
+        ensure_prompting(&r, &cached_cfg(dir.path()), Some("1234"))
+            .await
+            .unwrap();
+        assert_eq!(st.lock().unwrap().taps.len(), 2);
+        let runs = r.runs.lock().unwrap();
+        assert!(!runs.iter().any(|c| {
+            c.stdin.as_deref().is_some_and(|s| s.contains("1234"))
+                || c.args
+                    .iter()
+                    .any(|a| a.contains("1234") || a.contains("KEYCODE_ENTER"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn unmatched_button_texts_are_named_in_the_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let german =
+            |pkg: &str, n: usize| miui(pkg, n).replace("text=\"Install\"", "text=\"Installieren\"");
+        let (r, st) = prompting(german, 5, false);
+        let e = ensure_prompting(&r, &cached_cfg(dir.path()), None)
+            .await
+            .unwrap_err();
+        assert!(st.lock().unwrap().taps.is_empty());
+        let hint = e.hint.unwrap();
+        assert!(hint.contains("install_prompt_buttons"), "{hint}");
+        assert!(hint.contains("Installieren"), "{hint}");
+    }
+
+    #[tokio::test]
+    async fn a_screen_that_changes_between_reads_is_not_tapped() {
+        let dir = tempfile::tempdir().unwrap();
+        // The dialog flickers: no two consecutive reads agree.
+        let flicker = |pkg: &str, n: usize| {
+            if n.is_multiple_of(2) {
+                fixtures::NO_DIALOG.to_string()
+            } else {
+                miui(pkg, n)
+            }
+        };
+        let (r, st) = prompting(flicker, 20, false);
+        assert!(
+            ensure_prompting(&r, &cached_cfg(dir.path()), None)
+                .await
+                .is_err()
+        );
+        assert!(st.lock().unwrap().taps.is_empty());
     }
 
     #[test]

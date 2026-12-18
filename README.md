@@ -118,15 +118,21 @@ replacing the helper needs nobody at the phone. The scope is narrow:
 
 - It runs only while the tool's own `adb install` of a hash-verified UiA2 helper APK is in progress, and stops
   when that command returns.
-- It reads the screen with Android's built-in `uiautomator dump`. It acts only on a dialog from a known
-  installer package (`com.miui.securitycenter`, `com.android.packageinstaller`,
-  `com.google.android.packageinstaller`, and the ColorOS/OPPO/vivo security centers). That dialog must also
-  name the helper package being installed (`io.appium.uiautomator2.server` or `…server.test`, matched as a
-  whole name). A dialog for any other app is never touched.
-- It taps only an *enabled* button whose text is in `android.install_prompt_buttons` (default: Install,
-  Continue installation, Install anyway, Continue, Allow, and their Chinese equivalents; case-insensitive; a
-  countdown suffix such as `(5)` is ignored). It keeps polling through countdowns and multi-step dialogs.
-  Every tap is logged with the button text and coordinates. It never ticks "Remember my choice".
+- It reads the screen with Android's built-in `uiautomator dump`. It acts only when everything on screen
+  belongs to one known installer package (`com.miui.securitycenter`, `com.android.packageinstaller`,
+  `com.google.android.packageinstaller`, and the ColorOS/OPPO/vivo security centers), so no other app's
+  window (an overlay, split screen) is showing. That dialog must also show the helper package being installed
+  (`io.appium.uiautomator2.server` or `…server.test`) as a text of its own; a label or sentence that merely
+  contains the name does not count. A dialog for any other app is never touched. Installers that show only an
+  app label, not the package name, are therefore not accepted automatically.
+- It taps only an *enabled* button inside the dialog window whose text is in `android.install_prompt_buttons`
+  (default: Install, Continue installation, Install anyway, Continue, Allow, and their Chinese equivalents;
+  case-insensitive; a countdown suffix such as `(5)` is ignored). Two consecutive screen reads must agree on
+  the button before it is tapped, fresh reads are needed after each tap, and at most 4 taps are made per APK,
+  so a dialog that is going away is not tapped again. It keeps polling through countdowns and multi-step
+  dialogs. Every tap is logged with the button text and coordinates. It never ticks "Remember my choice".
+- On a phone in another language, the dialog's buttons may match none of the texts. The tool then logs the
+  texts it saw, and the install error's hint lists them: add the positive one to `install_prompt_buttons`.
 - If an install is needed while the phone is locked, the tool first unlocks it with the device's configured
   `pin` (`[devices."<serial>"]`), using the same steps as `unlock_device`. Otherwise it just wakes the screen.
   If the phone is locked and has no PIN, the install fails as before, and the hint says to configure one.
