@@ -242,7 +242,9 @@ Every agent session (each Claude Code window, each sub-agent) starts its own ser
 through **leases**: OS advisory locks (`flock`) on files in a shared state directory, `lease.state_dir` /
 `$AAT_STATE_DIR`, defaulting to `$XDG_STATE_HOME/agentic-app-tester`, else
 `~/Library/Application Support/agentic-app-tester` on macOS and `~/.local/state/agentic-app-tester`
-elsewhere. Every server that should coordinate must see the same directory.
+elsewhere. Every server that should coordinate must see the same directory. It is created private (`0700`);
+a directory owned by another user or writable by others is refused, and records owned by another user are
+ignored, because records name processes to stop.
 
 - **Device leases** (`devices/<id>.lock` plus a `.json` record: pid, session id, host port, start time, MCP
   client, helper pid). `start_session` takes the lease; while another server holds it, it fails with

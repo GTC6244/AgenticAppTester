@@ -133,8 +133,57 @@ impl Drop for Held {
     }
 }
 
+/// Reads a record. Records drive cleanup (adb forwards are removed, recorded
+/// processes are signalled), so one written by another user is ignored.
 fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+    let file = File::open(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata().ok()?.uid() != current_uid() {
+            tracing::warn!(path = %path.display(), "ignoring lease record owned by another user");
+            return None;
+        }
+    }
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Creates `dir` (and missing parents) private to this user, and refuses a
+/// directory another user owns or can write to: records in it are trusted
+/// to name processes to signal.
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| io_err("creating", dir, e))?;
+        let meta = fs::metadata(dir).map_err(|e| io_err("checking", dir, e))?;
+        if meta.uid() != current_uid() || meta.mode() & 0o022 != 0 {
+            return Err(ToolError::transport(
+                code::LEASE_ERROR,
+                format!(
+                    "lease directory {} is owned by another user or writable by others",
+                    dir.display()
+                ),
+            )
+            .with_hint(
+                "Use a lease.state_dir / $AAT_STATE_DIR that only you own and can write \
+                 (e.g. chmod 700 it).",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(dir).map_err(|e| io_err("creating", dir, e))?;
+    Ok(())
 }
 
 /// The lock-file layer (synchronous, no subprocesses).
@@ -151,6 +200,14 @@ impl Registry {
         &self.root
     }
 
+    /// Creates (or checks) the private root and `kind` directories.
+    pub fn ensure(&self, kind: &str) -> Result<PathBuf> {
+        ensure_private_dir(&self.root)?;
+        let dir = self.root.join(kind);
+        ensure_private_dir(&dir)?;
+        Ok(dir)
+    }
+
     fn paths(&self, kind: &str, name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let dir = self.root.join(kind);
         let lock = dir.join(format!("{name}.lock"));
@@ -161,8 +218,8 @@ impl Registry {
     /// Takes the lock without blocking; `None` if another holder has it
     /// (including another handle in this process).
     pub fn try_lock(&self, kind: &str, name: &str) -> Result<Option<Held>> {
-        let (dir, lock, record) = self.paths(kind, name);
-        fs::create_dir_all(&dir).map_err(|e| io_err("creating", &dir, e))?;
+        let (_, lock, record) = self.paths(kind, name);
+        self.ensure(kind)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -590,6 +647,13 @@ impl Leases {
     }
 }
 
+fn per_user(app: &str) -> String {
+    #[cfg(unix)]
+    return format!("{app}-{}", current_uid());
+    #[cfg(not(unix))]
+    app.to_string()
+}
+
 /// Default lease directory: `$XDG_STATE_HOME/agentic-app-tester`, else
 /// `~/Library/Application Support/agentic-app-tester` on macOS and
 /// `~/.local/state/agentic-app-tester` elsewhere.
@@ -604,7 +668,8 @@ pub fn default_state_dir() -> PathBuf {
             .join("Application Support")
             .join(app),
         Some(h) => PathBuf::from(h).join(".local").join("state").join(app),
-        None => std::env::temp_dir().join(app),
+        // The temp dir is shared between users: keep a per-user directory.
+        None => std::env::temp_dir().join(per_user(app)),
     }
 }
 
@@ -719,8 +784,8 @@ pub mod tests {
                 ident: "Thu Jan  1 00:00:00 1970 adb shell am instrument".into(),
             }),
         };
-        fs::create_dir_all(dir.join(DEVICES)).unwrap();
-        fs::create_dir_all(dir.join(PORTS)).unwrap();
+        reg.ensure(DEVICES).unwrap();
+        reg.ensure(PORTS).unwrap();
         fs::write(
             dir.join("devices/emu-1.json"),
             serde_json::to_vec(&dead).unwrap(),
@@ -803,8 +868,9 @@ pub mod tests {
             platform: Platform::Android,
             forwarder: None,
         };
-        fs::create_dir_all(dir.join(DEVICES)).unwrap();
-        fs::create_dir_all(dir.join(PORTS)).unwrap();
+        let reg = Registry::new(&dir);
+        reg.ensure(DEVICES).unwrap();
+        reg.ensure(PORTS).unwrap();
         fs::write(
             dir.join("devices/emu-1.json"),
             serde_json::to_vec(&dead).unwrap(),
@@ -946,6 +1012,33 @@ pub mod tests {
                 .lines()
                 .iter()
                 .any(|l| l.contains("778") && l.starts_with("kill"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dirs_are_private_and_shared_ones_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir().join("state");
+        let reg = Registry::new(&root);
+        assert!(reg.try_lock(DEVICES, "d").unwrap().is_some());
+        for d in [root.clone(), root.join(DEVICES)] {
+            let mode = fs::metadata(&d).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", d.display());
+        }
+        // A world-writable (e.g. shared /tmp) directory is not trusted.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+        let e = reg.try_lock(DEVICES, "d").err().unwrap();
+        assert_eq!(e.code, code::LEASE_ERROR);
+        assert!(e.message.contains("writable by others"), "{}", e.message);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_fallback_is_per_user() {
+        assert_eq!(
+            per_user("agentic-app-tester"),
+            format!("agentic-app-tester-{}", current_uid())
         );
     }
 
