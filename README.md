@@ -267,3 +267,7 @@ command sequence, the `bt-kbd` invocation, transport setup and teardown, and par
 
 Out of scope: building or signing WDA, CI with real devices, WebView/hybrid contexts, and test
 recording/codegen.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
