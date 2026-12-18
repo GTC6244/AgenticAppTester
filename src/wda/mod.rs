@@ -224,6 +224,23 @@ pub trait WdaProvisioner: Send + Sync {
 /// `xcrun devicectl device info lockState`: `Some(true)` if a passcode is
 /// required (locked), `Some(false)` if unlocked, `None` if unknown.
 pub async fn devicectl_lock_state(runner: &dyn CommandRunner, udid: &str) -> Option<bool> {
+    let text = devicectl_json(
+        runner,
+        "lockstate",
+        &["device", "info", "lockState", "--device", udid],
+    )
+    .await?;
+    parse_lock_state(&text)
+}
+
+/// Runs `xcrun devicectl <args> --quiet --json-output <tmp>` and returns the
+/// JSON it wrote. `None` when unknown: not macOS, devicectl missing (Xcode
+/// older than 15) or failing, or no output file. `tag` names the temp file.
+pub(crate) async fn devicectl_json(
+    runner: &dyn CommandRunner,
+    tag: &str,
+    args: &[&str],
+) -> Option<String> {
     // Tests run it against a fake runner on every OS.
     if !cfg!(target_os = "macos") && !cfg!(test) {
         return None;
@@ -232,30 +249,18 @@ pub async fn devicectl_lock_state(runner: &dyn CommandRunner, udid: &str) -> Opt
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    let json =
-        std::env::temp_dir().join(format!("aat-lockstate-{}-{nonce}.json", std::process::id()));
-    let cmd = Cmd::new(
-        "xcrun",
-        [
-            "devicectl".to_string(),
-            "device".into(),
-            "info".into(),
-            "lockState".into(),
-            "--device".into(),
-            udid.to_string(),
-            "--quiet".into(),
-            "--json-output".into(),
-            path_str(&json),
-        ],
-    )
-    .timeout(Duration::from_secs(30));
+    let json = std::env::temp_dir().join(format!("aat-{tag}-{}-{nonce}.json", std::process::id()));
+    let mut argv = vec!["devicectl".to_string()];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    argv.extend(["--quiet".into(), "--json-output".into(), path_str(&json)]);
+    let cmd = Cmd::new("xcrun", argv).timeout(Duration::from_secs(30));
     let ran = runner.run(&cmd).await;
     let text = std::fs::read_to_string(&json).ok();
     let _ = std::fs::remove_file(&json);
     if !ran.is_ok_and(|o| o.success()) {
         return None;
     }
-    parse_lock_state(&text?)
+    text
 }
 
 /// `result.passcodeRequired` from devicectl's JSON output.

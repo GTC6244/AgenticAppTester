@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::path_str;
+use super::devicectl_json;
 use crate::error::{ToolError, code};
 use crate::runner::{Cmd, CommandRunner};
 
@@ -30,35 +30,9 @@ pub struct DeviceOs {
 /// Every device `xcrun devicectl list devices` knows (empty when unknown:
 /// not macOS, devicectl missing or failing).
 pub async fn devicectl_devices(runner: &dyn CommandRunner) -> Vec<DeviceOs> {
-    // Tests run it against a fake runner on every OS.
-    if !cfg!(target_os = "macos") && !cfg!(test) {
-        return Vec::new();
-    }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let json =
-        std::env::temp_dir().join(format!("aat-devices-{}-{nonce}.json", std::process::id()));
-    let cmd = Cmd::new(
-        "xcrun",
-        [
-            "devicectl".to_string(),
-            "list".into(),
-            "devices".into(),
-            "--quiet".into(),
-            "--json-output".into(),
-            path_str(&json),
-        ],
-    )
-    .timeout(Duration::from_secs(30));
-    let ran = runner.run(&cmd).await;
-    let text = std::fs::read_to_string(&json).ok();
-    let _ = std::fs::remove_file(&json);
-    if !ran.is_ok_and(|o| o.success()) {
-        return Vec::new();
-    }
-    text.map(|t| parse_devicectl_devices(&t))
+    devicectl_json(runner, "devices", &["list", "devices"])
+        .await
+        .map(|t| parse_devicectl_devices(&t))
         .unwrap_or_default()
 }
 
