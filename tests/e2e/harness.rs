@@ -46,7 +46,11 @@ pub fn artifacts_dir(suite: &str) -> PathBuf {
 pub fn step(client: &mut McpClient, name: &str) {
     eprintln!("[e2e] {name}");
     client.record(&json!({"step": name}));
+    client.dismiss_system_dialogs(None);
 }
+
+/// Title text of Android's "app isn't responding" / crash dialogs.
+const SYSTEM_DIALOG_MARKERS: &[&str] = &["isn't responding", "keeps stopping", "has stopped"];
 
 /// A tool call's result.
 #[derive(Debug, Clone)]
@@ -95,6 +99,8 @@ pub struct McpClient {
     next_id: u64,
     transcript: File,
     timeout: Duration,
+    /// Dismiss Android ANR / crash dialogs (see `dismiss_system_dialogs`).
+    dialog_guard: bool,
 }
 
 impl McpClient {
@@ -144,6 +150,7 @@ impl McpClient {
             next_id: 1,
             transcript,
             timeout,
+            dialog_guard: false,
         };
         let init = c.request(
             "initialize",
@@ -159,6 +166,52 @@ impl McpClient {
         );
         c.notify("notifications/initialized", json!({}));
         c
+    }
+
+    /// Makes `step` and every unmatched `poll` round dismiss an Android
+    /// system dialog ("<app> isn't responding", "<app> keeps stopping") that
+    /// covers the screen. Slow CI emulators show one for the launcher or a
+    /// system app now and then; it is not what the test is about.
+    pub fn guard_system_dialogs(&mut self) {
+        self.dialog_guard = true;
+    }
+
+    /// If guarded and a system dialog is showing, taps "Wait" (or "Close
+    /// app" / "OK"). `tree` is a UI tree just fetched, if any. Best effort.
+    pub fn dismiss_system_dialogs(&mut self, tree: Option<&str>) {
+        if !self.dialog_guard {
+            return;
+        }
+        let fetched;
+        let tree = match tree {
+            Some(t) => t,
+            None => {
+                let out = self.call("get_ui_tree", json!({}));
+                if out.is_error {
+                    return;
+                }
+                fetched = out.text;
+                &fetched
+            }
+        };
+        let Some(marker) = SYSTEM_DIALOG_MARKERS.iter().find(|m| tree.contains(*m)) else {
+            return;
+        };
+        for label in ["Wait", "Close app", "OK"] {
+            let out = self.call("find_elements", json!({"by": "text", "value": label}));
+            if out.is_error {
+                continue;
+            }
+            let v = out.json();
+            if v["count"].as_u64().unwrap_or(0) == 0 {
+                continue;
+            }
+            eprintln!("[e2e] system dialog ({marker}) on screen; tapping {label:?}");
+            self.record(&json!({"dismiss_system_dialog": marker, "button": label}));
+            let _ = self.call("tap", json!({"element_id": v["elements"][0]["id"]}));
+            std::thread::sleep(Duration::from_millis(500));
+            return;
+        }
     }
 
     /// Appends a message to the transcript, with PINs and image data elided.
@@ -259,6 +312,10 @@ impl McpClient {
                 && let Some(v) = accept(&out.json())
             {
                 return v;
+            }
+            if self.dialog_guard {
+                let tree = (tool == "get_ui_tree" && !out.is_error).then(|| out.text.clone());
+                self.dismiss_system_dialogs(tree.as_deref());
             }
             if start.elapsed() > timeout {
                 panic!(
