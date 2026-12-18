@@ -109,6 +109,11 @@ impl Held {
         read_json(&self.record)
     }
 
+    /// Whether a record file exists (it may still be unreadable).
+    pub fn exists(&self) -> bool {
+        self.record.exists()
+    }
+
     /// Writes the record atomically (temp file + rename), so readers never
     /// see a partial record.
     pub fn write<T: Serialize>(&self, rec: &T) -> Result<()> {
@@ -357,25 +362,42 @@ impl Leases {
     /// what was reaped, as `devices/<id>` / `ports/<port>`.
     pub async fn sweep(&self) -> Vec<String> {
         let mut reaped = Vec::new();
-        for name in self.reg.records(DEVICES) {
-            if let Ok(Some(held)) = self.reg.try_lock(DEVICES, &name) {
-                if let Some(r) = held.record::<DeviceRecord>() {
-                    self.reap_device(&r).await;
+        for kind in [DEVICES, PORTS] {
+            for name in self.reg.records(kind) {
+                if self.reap_if_stale(kind, &name).await {
+                    reaped.push(format!("{kind}/{name}"));
                 }
-                drop(held);
-                reaped.push(format!("{DEVICES}/{name}"));
-            }
-        }
-        for name in self.reg.records(PORTS) {
-            if let Ok(Some(held)) = self.reg.try_lock(PORTS, &name) {
-                if let Some(r) = held.record::<PortRecord>() {
-                    self.reap_port(&r).await;
-                }
-                drop(held);
-                reaped.push(format!("{PORTS}/{name}"));
             }
         }
         reaped
+    }
+
+    /// Reaps one record if it is stale. A record can vanish between listing
+    /// and locking (its holder released it cleanly): that is not stale.
+    async fn reap_if_stale(&self, kind: &str, name: &str) -> bool {
+        let Ok(Some(held)) = self.reg.try_lock(kind, name) else {
+            return false;
+        };
+        if !held.exists() {
+            return false;
+        }
+        if kind == DEVICES {
+            if let Some(r) = held.record::<DeviceRecord>() {
+                self.reap_device(&r).await;
+            }
+        } else if let Some(r) = held.record::<PortRecord>() {
+            self.reap_port(&r).await;
+        }
+        true
+    }
+
+    /// Cleans up `port`'s lease if it is stale (lock free, record present).
+    async fn reap_stale_port(&self, port: u16) {
+        if let Ok(Some(held)) = self.reg.try_lock(PORTS, &port.to_string())
+            && let Some(r) = held.record::<PortRecord>()
+        {
+            self.reap_port(&r).await;
+        }
     }
 
     fn busy(&self, device: &str) -> ToolError {
@@ -425,6 +447,11 @@ impl Leases {
                 held.write(&rec)?;
                 if let Some(old) = stale {
                     self.reap_device(&old).await;
+                    // The dead holder's forward goes too, not only at the
+                    // next sweep or when that port is leased again.
+                    if let Some(port) = old.host_port {
+                        self.reap_stale_port(port).await;
+                    }
                 }
                 return Ok(DeviceLease { held, rec });
             }
@@ -752,6 +779,65 @@ pub mod tests {
         assert!(!lines.iter().any(|l| l.contains("--remove-all")));
         assert!(reg.records(DEVICES).is_empty() && reg.records(PORTS).is_empty());
         // A second sweep has nothing to do.
+        assert!(l.sweep().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn taking_a_stale_device_lease_removes_the_dead_holders_forward() {
+        let dir = temp_dir();
+        let dead = DeviceRecord {
+            pid: 999_999,
+            ident: "x".into(),
+            device: "emu-1".into(),
+            platform: Platform::Android,
+            session_id: Some("S".into()),
+            host_port: Some(8207),
+            started_at: 0,
+            client: None,
+            helper: None,
+        };
+        let port = PortRecord {
+            pid: 999_999,
+            port: 8207,
+            device: "emu-1".into(),
+            platform: Platform::Android,
+            forwarder: None,
+        };
+        fs::create_dir_all(dir.join(DEVICES)).unwrap();
+        fs::create_dir_all(dir.join(PORTS)).unwrap();
+        fs::write(
+            dir.join("devices/emu-1.json"),
+            serde_json::to_vec(&dead).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ports/8207.json"),
+            serde_json::to_vec(&port).unwrap(),
+        )
+        .unwrap();
+        let runner = FakeRunner::default();
+        let l = leases(&dir, runner.clone());
+        l.acquire_device("emu-1", Platform::Android, None, false)
+            .await
+            .unwrap();
+        assert!(
+            runner
+                .lines()
+                .contains(&"adb -s emu-1 forward --remove tcp:8207".to_string())
+        );
+        assert!(!dir.join("ports/8207.json").exists());
+    }
+
+    #[tokio::test]
+    async fn sweep_does_not_report_cleanly_released_leases() {
+        let dir = temp_dir();
+        let l = leases(&dir, FakeRunner::default());
+        // Listed by a sweep, then released cleanly before it is locked.
+        drop(l.lease_port(8209, "d", Platform::Android).await.unwrap());
+        assert!(!l.reap_if_stale(PORTS, "8209").await);
+        // A held lease is never stale either.
+        let _held = l.lease_port(8211, "d", Platform::Android).await.unwrap();
+        assert!(!l.reap_if_stale(PORTS, "8211").await);
         assert!(l.sweep().await.is_empty());
     }
 
