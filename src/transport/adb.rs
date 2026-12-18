@@ -1,0 +1,176 @@
+//! Thin adb wrapper over a [`CommandRunner`].
+
+use std::sync::Arc;
+
+use crate::error::Result;
+use crate::runner::{Background, Cmd, CommandRunner, Output, run_ok};
+
+pub const UIA2_SERVER_PKG: &str = "io.appium.uiautomator2.server";
+pub const UIA2_TEST_PKG: &str = "io.appium.uiautomator2.server.test";
+pub const UIA2_INSTRUMENTATION: &str =
+    "io.appium.uiautomator2.server.test/androidx.test.runner.AndroidJUnitRunner";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdbDevice {
+    pub serial: String,
+    pub state: String,
+    pub model: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Adb {
+    runner: Arc<dyn CommandRunner>,
+    path: String,
+}
+
+impl Adb {
+    pub fn new(runner: Arc<dyn CommandRunner>, path: impl Into<String>) -> Self {
+        Self {
+            runner,
+            path: path.into(),
+        }
+    }
+
+    pub fn runner(&self) -> &Arc<dyn CommandRunner> {
+        &self.runner
+    }
+
+    fn cmd<I, S>(&self, serial: Option<&str>, args: I) -> Cmd
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut all: Vec<String> = Vec::new();
+        if let Some(s) = serial {
+            all.push("-s".into());
+            all.push(s.into());
+        }
+        all.extend(args.into_iter().map(Into::into));
+        Cmd::new(self.path.clone(), all)
+    }
+
+    pub async fn devices(&self) -> Result<Vec<AdbDevice>> {
+        let out = run_ok(self.runner.as_ref(), &self.cmd(None, ["devices", "-l"])).await?;
+        Ok(parse_devices(&out.stdout))
+    }
+
+    /// `adb -s <serial> shell <args...>`; non-zero exit is a transport error.
+    pub async fn shell<I, S>(&self, serial: &str, args: I) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let cmd = self.cmd(
+            Some(serial),
+            std::iter::once("shell".to_string()).chain(args.into_iter().map(Into::into)),
+        );
+        run_ok(self.runner.as_ref(), &cmd).await
+    }
+
+    /// Like [`shell`](Self::shell) but the command line is redacted in logs/errors.
+    pub async fn shell_sensitive<I, S>(&self, serial: &str, args: I) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let cmd = self
+            .cmd(
+                Some(serial),
+                std::iter::once("shell".to_string()).chain(args.into_iter().map(Into::into)),
+            )
+            .sensitive();
+        run_ok(self.runner.as_ref(), &cmd).await
+    }
+
+    pub async fn forward(&self, serial: &str, host_port: u16, device_port: u16) -> Result<()> {
+        let cmd = self.cmd(
+            Some(serial),
+            [
+                "forward".to_string(),
+                format!("tcp:{host_port}"),
+                format!("tcp:{device_port}"),
+            ],
+        );
+        run_ok(self.runner.as_ref(), &cmd).await.map(|_| ())
+    }
+
+    pub async fn remove_forward(&self, serial: &str, host_port: u16) -> Result<()> {
+        let cmd = self.cmd(
+            Some(serial),
+            [
+                "forward".to_string(),
+                "--remove".into(),
+                format!("tcp:{host_port}"),
+            ],
+        );
+        run_ok(self.runner.as_ref(), &cmd).await.map(|_| ())
+    }
+
+    pub async fn install(&self, serial: &str, apk: &str) -> Result<()> {
+        let cmd = self.cmd(Some(serial), ["install", "-r", "-g", apk]);
+        run_ok(self.runner.as_ref(), &cmd).await.map(|_| ())
+    }
+
+    pub async fn is_package_installed(&self, serial: &str, pkg: &str) -> Result<bool> {
+        let out = self.shell(serial, ["pm", "list", "packages", pkg]).await?;
+        let want = format!("package:{pkg}");
+        Ok(out.stdout.lines().any(|l| l.trim() == want))
+    }
+
+    /// Starts the UiAutomator2 server instrumentation in the background.
+    pub async fn start_uia2_instrumentation(&self, serial: &str) -> Result<Box<dyn Background>> {
+        let cmd = self.cmd(
+            Some(serial),
+            [
+                "shell",
+                "am",
+                "instrument",
+                "-w",
+                "-e",
+                "disableAnalytics",
+                "true",
+                UIA2_INSTRUMENTATION,
+            ],
+        );
+        self.runner.spawn(&cmd).await
+    }
+}
+
+/// Parses `adb devices -l` output.
+pub fn parse_devices(out: &str) -> Vec<AdbDevice> {
+    out.lines()
+        .filter(|l| !l.starts_with("List of devices") && !l.starts_with('*'))
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let serial = parts.next()?.to_string();
+            let state = parts.next()?.to_string();
+            let model = parts
+                .find_map(|p| p.strip_prefix("model:"))
+                .map(str::to_string);
+            Some(AdbDevice {
+                serial,
+                state,
+                model,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_device_list() {
+        let out = "List of devices attached\n\
+                   * daemon started successfully\n\
+                   emulator-5554          device product:sdk model:sdk_gphone64 device:emu64 transport_id:1\n\
+                   R58M123ABC             unauthorized usb:1-1 transport_id:2\n\n";
+        let d = parse_devices(out);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].serial, "emulator-5554");
+        assert_eq!(d[0].state, "device");
+        assert_eq!(d[0].model.as_deref(), Some("sdk_gphone64"));
+        assert_eq!(d[1].state, "unauthorized");
+    }
+}

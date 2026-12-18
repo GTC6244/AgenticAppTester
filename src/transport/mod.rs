@@ -1,0 +1,407 @@
+//! Transport layer: port forwards and on-device helper lifecycle.
+//!
+//! ```text
+//! host MCP server ──HTTP──▶ 127.0.0.1:<host_port> ──forward──▶ device:<helper_port>
+//!                                                          (UiA2 6790 / WDA 8100)
+//! ```
+
+pub mod adb;
+pub mod ports;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::config::{AndroidConfig, IosConfig, expand};
+use crate::error::{Result, ToolError, code};
+use crate::helper::HelperClient;
+use crate::runner::{Background, Cmd, CommandRunner};
+
+use adb::{Adb, UIA2_SERVER_PKG, UIA2_TEST_PKG};
+
+/// Background processes owned on behalf of one device's helper.
+#[derive(Default)]
+pub struct HelperProcesses {
+    /// Port forwarder (iOS); killed when the session ends.
+    pub forwarder: Option<Box<dyn Background>>,
+    /// Helper launcher (UiA2 instrumentation / WDA xcodebuild). Survives
+    /// `end_session` unless `stop_helper` is requested.
+    pub helper: Option<Box<dyn Background>>,
+}
+
+impl HelperProcesses {
+    pub fn kill_forwarder(&mut self) {
+        if let Some(mut p) = self.forwarder.take() {
+            p.kill();
+        }
+    }
+    pub fn kill_helper(&mut self) {
+        if let Some(mut p) = self.helper.take() {
+            p.kill();
+        }
+    }
+}
+
+/// Polls `GET /status` until it answers or `timeout` passes.
+pub async fn wait_ready(client: &HelperClient, timeout: Duration, poll: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if client.is_ready().await {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+pub struct AndroidTransport {
+    pub adb: Adb,
+    pub cfg: AndroidConfig,
+    pub poll: Duration,
+}
+
+impl AndroidTransport {
+    /// Forwards `host_port` to the UiA2 server port and makes sure the server
+    /// answers `/status`, installing/launching it if needed.
+    pub async fn setup(
+        &self,
+        serial: &str,
+        host_port: u16,
+        launch_helper: bool,
+        procs: &mut HelperProcesses,
+    ) -> Result<HelperClient> {
+        self.adb
+            .forward(serial, host_port, self.cfg.helper_device_port)
+            .await?;
+        let client = HelperClient::for_port(host_port);
+        if client.is_ready().await {
+            return Ok(client);
+        }
+        if !launch_helper {
+            return Err(ToolError::transport(
+                code::HELPER_UNREACHABLE,
+                format!("UiAutomator2 server not answering on host port {host_port}"),
+            )
+            .with_hint("Start it, or call start_session with launch_helper=true."));
+        }
+        self.ensure_installed(serial).await?;
+        procs.kill_helper();
+        procs.helper = Some(self.adb.start_uia2_instrumentation(serial).await?);
+        let timeout = Duration::from_secs(self.cfg.startup_timeout_secs);
+        if wait_ready(&client, timeout, self.poll).await {
+            Ok(client)
+        } else {
+            procs.kill_helper();
+            Err(ToolError::transport(
+                code::HELPER_START_FAILED,
+                format!("UiAutomator2 server did not answer /status within {timeout:?}"),
+            )
+            .with_hint(
+                "Check `adb logcat | grep -i uiautomator`; another UiAutomation client (e.g. a running Appium) can block it.",
+            ))
+        }
+    }
+
+    async fn ensure_installed(&self, serial: &str) -> Result<()> {
+        let server = self
+            .adb
+            .is_package_installed(serial, UIA2_SERVER_PKG)
+            .await?;
+        let test = self.adb.is_package_installed(serial, UIA2_TEST_PKG).await?;
+        if server && test {
+            return Ok(());
+        }
+        match (&self.cfg.server_apk, &self.cfg.test_apk) {
+            (Some(s), Some(t)) => {
+                self.adb.install(serial, &s.to_string_lossy()).await?;
+                self.adb.install(serial, &t.to_string_lossy()).await
+            }
+            _ => Err(ToolError::transport(
+                code::HELPER_START_FAILED,
+                "UiAutomator2 server APKs are not installed on the device",
+            )
+            .with_hint(
+                "Install both appium-uiautomator2-server APKs with `adb install -r -g`, or set android.server_apk and android.test_apk in the config.",
+            )),
+        }
+    }
+
+    pub async fn teardown(
+        &self,
+        serial: &str,
+        host_port: u16,
+        stop_helper: bool,
+        procs: &mut HelperProcesses,
+    ) {
+        if let Err(e) = self.adb.remove_forward(serial, host_port).await {
+            tracing::warn!(error = %e, "removing forward failed");
+        }
+        if stop_helper {
+            procs.kill_helper();
+            let _ = self
+                .adb
+                .shell(serial, ["am", "force-stop", UIA2_SERVER_PKG])
+                .await;
+        }
+    }
+}
+
+pub struct IosTransport {
+    pub runner: Arc<dyn CommandRunner>,
+    pub cfg: IosConfig,
+    pub poll: Duration,
+    /// How long to wait for an already-running WDA after starting the forwarder.
+    pub forward_grace: Duration,
+}
+
+impl IosTransport {
+    fn template(&self, template: &[String], udid: &str, host_port: u16) -> Option<Cmd> {
+        let expanded = expand(
+            template,
+            &[
+                ("udid", udid),
+                ("host_port", &host_port.to_string()),
+                ("device_port", &self.cfg.wda_device_port.to_string()),
+            ],
+        );
+        let (program, args) = expanded.split_first()?;
+        Some(Cmd::new(program.clone(), args.to_vec()))
+    }
+
+    pub async fn setup(
+        &self,
+        udid: &str,
+        host_port: u16,
+        launch_helper: bool,
+        procs: &mut HelperProcesses,
+    ) -> Result<HelperClient> {
+        let client = HelperClient::for_port(host_port);
+        if let Some(cmd) = self.template(&self.cfg.forward_command, udid, host_port) {
+            procs.kill_forwarder();
+            procs.forwarder = Some(self.runner.spawn(&cmd).await?);
+        }
+        if wait_ready(&client, self.forward_grace, self.poll).await {
+            return Ok(client);
+        }
+        let launch = self.template(&self.cfg.wda_launch_command, udid, host_port);
+        match launch {
+            Some(cmd) if launch_helper => {
+                procs.kill_helper();
+                procs.helper = Some(self.runner.spawn(&cmd).await?);
+                let timeout = Duration::from_secs(self.cfg.startup_timeout_secs);
+                if wait_ready(&client, timeout, self.poll).await {
+                    Ok(client)
+                } else {
+                    procs.kill_helper();
+                    procs.kill_forwarder();
+                    Err(ToolError::transport(
+                        code::HELPER_START_FAILED,
+                        format!("WebDriverAgent did not answer /status within {timeout:?}"),
+                    )
+                    .with_hint(
+                        "Check that WDA is built and signed for this device, the device trusts the developer certificate, and the forwarder works.",
+                    ))
+                }
+            }
+            _ => {
+                procs.kill_forwarder();
+                Err(ToolError::transport(
+                    code::HELPER_UNREACHABLE,
+                    format!("WebDriverAgent not reachable on host port {host_port}"),
+                )
+                .with_hint(
+                    "Launch a signed WebDriverAgentRunner on the device (xcodebuild test-without-building, `ios runwda` or pymobiledevice3), or set ios.wda_launch_command.",
+                ))
+            }
+        }
+    }
+
+    pub fn teardown(&self, stop_helper: bool, procs: &mut HelperProcesses) {
+        procs.kill_forwarder();
+        if stop_helper {
+            procs.kill_helper();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::Output;
+    use crate::runner::fake::FakeRunner;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn ready_server() -> MockServer {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/status"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"value": {"ready": true}})),
+            )
+            .mount(&s)
+            .await;
+        s
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn android(runner: FakeRunner, cfg: AndroidConfig) -> AndroidTransport {
+        AndroidTransport {
+            adb: Adb::new(Arc::new(runner), "adb"),
+            cfg,
+            poll: Duration::from_millis(10),
+        }
+    }
+
+    #[tokio::test]
+    async fn android_forward_when_helper_already_running() {
+        let server = ready_server().await;
+        let port = server.address().port();
+        let runner = FakeRunner::default();
+        let t = android(runner.clone(), AndroidConfig::default());
+        let mut procs = HelperProcesses::default();
+        t.setup("emu-1", port, true, &mut procs).await.unwrap();
+        assert_eq!(
+            runner.lines(),
+            [format!("adb -s emu-1 forward tcp:{port} tcp:6790")]
+        );
+        assert!(runner.spawn_lines().is_empty());
+
+        t.teardown("emu-1", port, false, &mut procs).await;
+        assert_eq!(
+            runner.lines().last().unwrap(),
+            &format!("adb -s emu-1 forward --remove tcp:{port}")
+        );
+    }
+
+    #[tokio::test]
+    async fn android_launches_instrumentation_when_status_fails() {
+        let port = free_port();
+        let runner = FakeRunner::new(|c| {
+            Ok(if c.args.contains(&"pm".to_string()) {
+                let pkg = c.args.last().unwrap();
+                Output::ok(format!("package:{pkg}\n"))
+            } else {
+                Output::ok("")
+            })
+        });
+        let cfg = AndroidConfig {
+            startup_timeout_secs: 0,
+            ..Default::default()
+        };
+        let t = android(runner.clone(), cfg);
+        let mut procs = HelperProcesses::default();
+        let e = t.setup("emu-1", port, true, &mut procs).await.unwrap_err();
+        assert_eq!(e.code, code::HELPER_START_FAILED);
+        assert!(e.is_transport());
+        assert_eq!(
+            runner.spawn_lines(),
+            [
+                "adb -s emu-1 shell am instrument -w -e disableAnalytics true \
+              io.appium.uiautomator2.server.test/androidx.test.runner.AndroidJUnitRunner"
+            ]
+        );
+        // The failed helper launch is cleaned up.
+        assert_eq!(runner.killed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn android_missing_apks_is_transport_error_with_hint() {
+        let port = free_port();
+        let runner = FakeRunner::default(); // pm list packages returns nothing
+        let t = android(runner.clone(), AndroidConfig::default());
+        let e = t
+            .setup("emu-1", port, true, &mut HelperProcesses::default())
+            .await
+            .unwrap_err();
+        assert!(e.is_transport());
+        assert!(e.hint.unwrap().contains("adb install"));
+        assert!(runner.spawn_lines().is_empty());
+    }
+
+    #[tokio::test]
+    async fn android_installs_configured_apks() {
+        let port = free_port();
+        let runner = FakeRunner::default();
+        let cfg = AndroidConfig {
+            server_apk: Some("/a/server.apk".into()),
+            test_apk: Some("/a/test.apk".into()),
+            startup_timeout_secs: 0,
+            ..Default::default()
+        };
+        let t = android(runner.clone(), cfg);
+        let _ = t
+            .setup("emu-1", port, true, &mut HelperProcesses::default())
+            .await;
+        let lines = runner.lines();
+        assert!(lines.contains(&"adb -s emu-1 install -r -g /a/server.apk".to_string()));
+        assert!(lines.contains(&"adb -s emu-1 install -r -g /a/test.apk".to_string()));
+    }
+
+    #[tokio::test]
+    async fn ios_spawns_forwarder_and_uses_running_wda() {
+        let server = ready_server().await;
+        let port = server.address().port();
+        let runner = FakeRunner::default();
+        let t = IosTransport {
+            runner: Arc::new(runner.clone()),
+            cfg: IosConfig::default(),
+            poll: Duration::from_millis(10),
+            forward_grace: Duration::from_millis(50),
+        };
+        let mut procs = HelperProcesses::default();
+        let c = t.setup("UDID-1", port, true, &mut procs).await.unwrap();
+        assert_eq!(c.base(), format!("http://127.0.0.1:{port}"));
+        assert_eq!(
+            runner.spawn_lines(),
+            [format!("iproxy {port}:8100 -u UDID-1")]
+        );
+        t.teardown(false, &mut procs);
+        assert_eq!(runner.killed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ios_launches_wda_or_reports_transport_error() {
+        let port = free_port();
+        let runner = FakeRunner::default();
+        let mut cfg = IosConfig {
+            startup_timeout_secs: 0,
+            ..Default::default()
+        };
+        let t = IosTransport {
+            runner: Arc::new(runner.clone()),
+            cfg: cfg.clone(),
+            poll: Duration::from_millis(5),
+            forward_grace: Duration::from_millis(5),
+        };
+        let e = t
+            .setup("U", port, true, &mut HelperProcesses::default())
+            .await
+            .unwrap_err();
+        assert_eq!((e.is_transport(), e.code), (true, code::HELPER_UNREACHABLE));
+
+        cfg.wda_launch_command = ["ios", "runwda", "--udid={udid}"]
+            .map(String::from)
+            .to_vec();
+        let t = IosTransport { cfg, ..t };
+        let e = t
+            .setup("U", port, true, &mut HelperProcesses::default())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code::HELPER_START_FAILED);
+        assert!(
+            runner
+                .spawn_lines()
+                .contains(&"ios runwda --udid=U".to_string())
+        );
+    }
+}

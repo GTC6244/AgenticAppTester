@@ -1,0 +1,258 @@
+//! Configuration: a TOML file plus environment overrides.
+//!
+//! Lookup order for the file: `--config <path>`, `$AAT_CONFIG`, then
+//! `$XDG_CONFIG_HOME/agentic-app-tester/config.toml` (or
+//! `~/.config/agentic-app-tester/config.toml`). A missing default file is fine;
+//! everything has defaults.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub android: AndroidConfig,
+    pub ios: IosConfig,
+    /// Per-device settings keyed by adb serial or iOS UDID.
+    pub devices: HashMap<String, DeviceConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AndroidConfig {
+    pub adb: String,
+    /// Port the UiAutomator2 server listens on, on the device.
+    pub helper_device_port: u16,
+    /// Inclusive host port range for forwards.
+    pub port_range: [u16; 2],
+    /// Optional APKs, installed automatically when the helper is missing.
+    pub server_apk: Option<PathBuf>,
+    pub test_apk: Option<PathBuf>,
+    pub startup_timeout_secs: u64,
+    pub unlock_step_delay_ms: u64,
+}
+
+impl Default for AndroidConfig {
+    fn default() -> Self {
+        Self {
+            adb: "adb".into(),
+            helper_device_port: 6790,
+            port_range: [8200, 8299],
+            server_apk: None,
+            test_apk: None,
+            startup_timeout_secs: 30,
+            unlock_step_delay_ms: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IosWake {
+    /// `bt-kbd key space` (default).
+    #[default]
+    KeySpace,
+    /// WebDriverAgent `POST /wda/unlock` (falls back to key space on error).
+    WdaUnlock,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IosConfig {
+    /// Port WebDriverAgent listens on, on the device.
+    pub wda_device_port: u16,
+    pub port_range: [u16; 2],
+    /// Port-forward command template. Placeholders: `{udid}`, `{host_port}`,
+    /// `{device_port}`. Empty = no forwarding (simulator / WDA already on host).
+    pub forward_command: Vec<String>,
+    /// Optional command that launches WDA when `/status` does not answer.
+    /// Placeholders: `{udid}`, `{device_port}`.
+    pub wda_launch_command: Vec<String>,
+    /// Command listing connected UDIDs (one per line, or go-ios JSON).
+    pub list_command: Vec<String>,
+    pub startup_timeout_secs: u64,
+    /// Path of the `bt-kbd` ESP32 keyboard driver.
+    pub bt_kbd: String,
+    /// Default serial port of the ESP32 (else bt-kbd uses $BT_KBD_PORT / autodetect).
+    pub bt_kbd_port: Option<String>,
+    /// `--timeout` passed to `bt-kbd type`.
+    pub bt_kbd_timeout_secs: u64,
+    pub unlock_step_delay_ms: u64,
+    pub wake: IosWake,
+}
+
+impl Default for IosConfig {
+    fn default() -> Self {
+        Self {
+            wda_device_port: 8100,
+            port_range: [8100, 8199],
+            forward_command: ["iproxy", "{host_port}:{device_port}", "-u", "{udid}"]
+                .map(String::from)
+                .to_vec(),
+            wda_launch_command: Vec::new(),
+            list_command: ["idevice_id", "-l"].map(String::from).to_vec(),
+            startup_timeout_secs: 60,
+            bt_kbd: "bt-kbd".into(),
+            bt_kbd_port: None,
+            bt_kbd_timeout_secs: 10,
+            unlock_step_delay_ms: 500,
+            wake: IosWake::KeySpace,
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeviceConfig {
+    /// Lock-screen PIN/passcode. Never logged.
+    pub pin: Option<String>,
+    /// iOS: passcode is alphanumeric, so Enter is pressed after typing.
+    pub alphanumeric: bool,
+    /// iOS: serial port of the ESP32 paired with this phone.
+    pub bt_kbd_port: Option<String>,
+    /// Preferred host port for this device's forward.
+    pub host_port: Option<u16>,
+}
+
+impl fmt::Debug for DeviceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceConfig")
+            .field("pin", &self.pin.as_ref().map(|_| "***"))
+            .field("alphanumeric", &self.alphanumeric)
+            .field("bt_kbd_port", &self.bt_kbd_port)
+            .field("host_port", &self.host_port)
+            .finish()
+    }
+}
+
+impl Config {
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// Loads the config file (if any) and applies environment overrides.
+    pub fn load(explicit: Option<&Path>) -> anyhow::Result<Self> {
+        let env_path = std::env::var_os("AAT_CONFIG").map(PathBuf::from);
+        let mut cfg = match explicit.map(Path::to_path_buf).or(env_path) {
+            Some(path) => {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+                Self::parse(&text)?
+            }
+            None => match default_path() {
+                Some(p) if p.exists() => Self::parse(&std::fs::read_to_string(&p)?)?,
+                _ => Self::default(),
+            },
+        };
+        cfg.apply_env(|k| std::env::var(k).ok());
+        Ok(cfg)
+    }
+
+    pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) {
+        if let Some(v) = get("AAT_ADB") {
+            self.android.adb = v;
+        }
+        if let Some(v) = get("AAT_BT_KBD") {
+            self.ios.bt_kbd = v;
+        }
+        if let Some(v) = get("AAT_BT_KBD_PORT") {
+            self.ios.bt_kbd_port = Some(v);
+        }
+    }
+
+    pub fn device(&self, id: &str) -> DeviceConfig {
+        self.devices.get(id).cloned().unwrap_or_default()
+    }
+}
+
+fn default_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("agentic-app-tester").join("config.toml"))
+}
+
+/// Expands `{key}` placeholders in a command template.
+pub fn expand(template: &[String], vars: &[(&str, &str)]) -> Vec<String> {
+    template
+        .iter()
+        .map(|part| {
+            vars.iter().fold(part.clone(), |acc, (k, v)| {
+                acc.replace(&format!("{{{k}}}"), v)
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_config_and_hides_pin() {
+        let cfg = Config::parse(
+            r#"
+            [android]
+            adb = "/opt/adb"
+            port_range = [9000, 9001]
+            [ios]
+            bt_kbd = "/usr/local/bin/bt-kbd"
+            forward_command = []
+            wake = "wda_unlock"
+            [devices."emulator-5554"]
+            pin = "1234"
+            [devices."0000-ABC"]
+            pin = "abcd"
+            alphanumeric = true
+            bt_kbd_port = "/dev/cu.usbserial-1"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.android.adb, "/opt/adb");
+        assert_eq!(cfg.android.helper_device_port, 6790);
+        assert_eq!(cfg.android.port_range, [9000, 9001]);
+        assert!(cfg.ios.forward_command.is_empty());
+        assert_eq!(cfg.ios.wake, IosWake::WdaUnlock);
+        let d = cfg.device("0000-ABC");
+        assert!(d.alphanumeric);
+        assert!(!format!("{cfg:?}").contains("1234"));
+        assert!(!format!("{cfg:?}").contains("abcd"));
+        assert!(cfg.device("unknown").pin.is_none());
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        assert!(Config::parse("[android]\nadbb = \"x\"").is_err());
+    }
+
+    #[test]
+    fn env_overrides() {
+        let mut cfg = Config::default();
+        cfg.apply_env(|k| match k {
+            "AAT_BT_KBD_PORT" => Some("/dev/x".into()),
+            "AAT_ADB" => Some("/a/adb".into()),
+            _ => None,
+        });
+        assert_eq!(cfg.ios.bt_kbd_port.as_deref(), Some("/dev/x"));
+        assert_eq!(cfg.android.adb, "/a/adb");
+    }
+
+    #[test]
+    fn expands_templates() {
+        let t = IosConfig::default().forward_command;
+        assert_eq!(
+            expand(
+                &t,
+                &[
+                    ("udid", "U1"),
+                    ("host_port", "8101"),
+                    ("device_port", "8100")
+                ]
+            ),
+            ["iproxy", "8101:8100", "-u", "U1"]
+        );
+    }
+}
