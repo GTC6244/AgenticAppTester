@@ -78,6 +78,45 @@ impl Esp32PinUnlocker {
                 .with_hint("Call start_session for this device first.")
         })
     }
+
+    /// Keyboard part of an unlock: check the board, optionally wake the
+    /// screen with a key press, then type the passcode (over stdin).
+    async fn type_passcode(&self, pin: &Pin, wake: bool) -> Result<()> {
+        let status = self.bt_kbd(self.cmd(&["status"]), None).await?;
+        if status != "connected" {
+            return Err(ToolError::transport(
+                code::KEYBOARD_NOT_CONNECTED,
+                format!("ESP32 keyboard is not connected to the iPhone (status: {status})"),
+            )
+            .with_hint("Pair the iPhone with the ESP32 keyboard in Settings > Bluetooth, and keep it in range."));
+        }
+
+        if wake {
+            self.bt_kbd(self.cmd(&["key", "space"]), None).await?;
+        }
+        self.pause().await;
+
+        let timeout = self.type_timeout_secs.max(1).to_string();
+        let mut input = pin.expose().to_string();
+        if self.alphanumeric {
+            input.push('\n');
+        }
+        let cmd = self
+            .cmd(&["--timeout", &timeout, "type", "-"])
+            .stdin(input)
+            .sensitive();
+        self.bt_kbd(cmd, Some(pin.expose())).await?;
+        self.pause().await;
+        Ok(())
+    }
+
+    /// Unlocks a phone that XCTest has just reported as locked, before WDA
+    /// runs (so there is no `/wda/locked` to ask). The report means the lock
+    /// screen has focus, so the passcode cannot land in an app's text field.
+    /// The caller verifies by launching WDA again.
+    pub async fn unlock_reported_locked(&self, pin: &Pin) -> Result<()> {
+        self.type_passcode(pin, true).await
+    }
 }
 
 #[async_trait]
@@ -117,35 +156,11 @@ impl PinUnlocker for Esp32PinUnlocker {
             });
         }
 
-        let status = self.bt_kbd(self.cmd(&["status"]), None).await?;
-        if status != "connected" {
-            return Err(ToolError::transport(
-                code::KEYBOARD_NOT_CONNECTED,
-                format!("ESP32 keyboard is not connected to the iPhone (status: {status})"),
-            )
-            .with_hint("Pair the iPhone with the ESP32 keyboard in Settings > Bluetooth, and keep it in range."));
-        }
-
         let woke_by_wda = match (self.wake, &self.wda) {
             (IosWake::WdaUnlock, Some(wda)) => wda.post("/wda/unlock", json!({})).await.is_ok(),
             _ => false,
         };
-        if !woke_by_wda {
-            self.bt_kbd(self.cmd(&["key", "space"]), None).await?;
-        }
-        self.pause().await;
-
-        let timeout = self.type_timeout_secs.max(1).to_string();
-        let mut input = pin.expose().to_string();
-        if self.alphanumeric {
-            input.push('\n');
-        }
-        let cmd = self
-            .cmd(&["--timeout", &timeout, "type", "-"])
-            .stdin(input)
-            .sensitive();
-        self.bt_kbd(cmd, Some(pin.expose())).await?;
-        self.pause().await;
+        self.type_passcode(pin, !woke_by_wda).await?;
 
         if self.is_locked().await? {
             return Err(ToolError::app(code::UNLOCK_FAILED, "device is still locked after typing the passcode")

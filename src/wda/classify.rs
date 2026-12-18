@@ -19,8 +19,9 @@ const RULES: &[Rule] = &[
     Rule {
         code: code::DEVICE_LOCKED,
         what: "the device is locked, so XCTest cannot launch WebDriverAgent",
-        hint: "Unlock the iPhone (by hand, or with the ESP32 keyboard: `bt-kbd key space`, then the passcode) and keep \
-               it on the home screen, then call start_session again.",
+        hint: "Set devices.\"<udid>\".pin and pair the ESP32 keyboard (ios.bt_kbd_port) so start_session unlocks the \
+               phone itself and relaunches WDA; otherwise unlock it with `bt-kbd key space` plus the passcode, then call \
+               start_session again.",
         matches: |l| {
             (l.contains("unlock ") && l.contains("to continue"))
                 || l.contains("because the device is locked")
@@ -32,8 +33,9 @@ const RULES: &[Rule] = &[
     Rule {
         code: code::TUNNEL_MISSING,
         what: "iOS 17+ needs a RemoteXPC tunnel to start XCTest, and none is running",
-        hint: "In a separate terminal, run `sudo ios tunnel start` (go-ios) and leave it running, then call \
-               start_session again. This server never runs sudo itself.",
+        hint: "One-time setup: run the go-ios tunnel agent as a launchd/systemd service (`sudo ios tunnel start`, \
+               see the README), or switch to ios.wda.provisioner = \"xcodebuild\" on macOS, which needs no tunnel. This \
+               server never runs sudo itself.",
         matches: |l| {
             l.contains("missing tunnel address")
                 || l.contains("failed to get tunnel info")
@@ -60,8 +62,8 @@ const RULES: &[Rule] = &[
     Rule {
         code: code::DEVELOPER_CERT_NOT_TRUSTED,
         what: "the device does not trust the developer certificate WebDriverAgent is signed with",
-        hint: "On the iPhone open Settings > General > VPN & Device Management, tap your developer app certificate \
-               and choose Trust, then call start_session again.",
+        hint: "One-time setup on the iPhone: Settings > General > VPN & Device Management, tap your developer app \
+               certificate and choose Trust. It stays trusted for later builds signed by the same team.",
         matches: |l| {
             l.contains("not been explicitly trusted")
                 || l.contains("certificate is not trusted")

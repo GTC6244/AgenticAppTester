@@ -3,8 +3,9 @@
 //! managed child. Xcode reaches iOS 17+ devices through CoreDevice, so no
 //! go-ios tunnel is needed.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,11 +18,17 @@ use crate::runner::{Cmd, CommandRunner, run_ok};
 pub struct XcodebuildProvisioner {
     cfg: WdaConfig,
     runner: Arc<dyn CommandRunner>,
+    /// Derived data directory last used per device (for `invalidate`).
+    derived: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl XcodebuildProvisioner {
     pub fn new(cfg: WdaConfig, runner: Arc<dyn CommandRunner>) -> Self {
-        Self { cfg, runner }
+        Self {
+            cfg,
+            runner,
+            derived: Mutex::new(HashMap::new()),
+        }
     }
 }
 
@@ -40,9 +47,23 @@ impl WdaProvisioner for XcodebuildProvisioner {
             return super::sim::prepare(&self.cfg, self.runner.as_ref(), target).await;
         }
         let signing = Signing::from_config(&self.cfg)?;
-        Xcode::new(&self.cfg, self.runner.as_ref())
+        let (cmd, derived) = Xcode::new(&self.cfg, self.runner.as_ref())
             .prepare(target, Some(signing))
-            .await
+            .await?;
+        self.derived
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(target.udid.clone(), derived);
+        Ok(cmd)
+    }
+
+    async fn invalidate(&self, target: &Target) -> bool {
+        let derived = self
+            .derived
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&target.udid);
+        derived.is_some_and(|d| invalidate(&d))
     }
 }
 
@@ -222,7 +243,12 @@ impl<'a> Xcode<'a> {
 
     /// Returns the `test-without-building` command, building first unless
     /// this (version, team, bundle id, Xcode, device) is already built.
-    pub async fn prepare(&self, target: &Target, signing: Option<Signing>) -> Result<Cmd> {
+    /// Returns the launch command and the derived data directory.
+    pub async fn prepare(
+        &self,
+        target: &Target,
+        signing: Option<Signing>,
+    ) -> Result<(Cmd, PathBuf)> {
         let xcode = self.version().await?;
         let (src, wda_version) = self.source().await?;
         let key = match &signing {
@@ -235,7 +261,13 @@ impl<'a> Xcode<'a> {
             .join("derived")
             .join(sanitize(&key))
             .join(sanitize(&target.udid));
-        let xctestrun = match find_xctestrun(&derived) {
+        let mut cached = find_xctestrun(&derived);
+        if cached.is_some() && signing.is_some() && self.profile_expires_soon(&derived).await {
+            tracing::info!(derived = %derived.display(), "WebDriverAgent's provisioning profile expires soon; rebuilding to re-sign it");
+            invalidate(&derived);
+            cached = None;
+        }
+        let xctestrun = match cached {
             Some(f) => {
                 tracing::info!(xctestrun = %f.display(), "reusing WebDriverAgent build");
                 f
@@ -256,7 +288,7 @@ impl<'a> Xcode<'a> {
                 })?
             }
         };
-        Ok(Cmd::new(
+        let cmd = Cmd::new(
             &self.cfg.xcodebuild,
             [
                 "test-without-building".to_string(),
@@ -267,7 +299,29 @@ impl<'a> Xcode<'a> {
             ],
         )
         // xcodebuild passes TEST_RUNNER_<X> to the runner as <X>.
-        .env("TEST_RUNNER_USE_PORT", target.port.to_string()))
+        .env("TEST_RUNNER_USE_PORT", target.port.to_string());
+        Ok((cmd, derived))
+    }
+
+    /// True if the profile embedded in the cached runner expires within
+    /// `renew_profile_days` (or already has). Unknown = false.
+    async fn profile_expires_soon(&self, derived: &Path) -> bool {
+        let Some(profile) = embedded_profile(derived) else {
+            return false;
+        };
+        let cmd = Cmd::new("security", ["cms", "-D", "-i", &path_str(&profile)]);
+        let Ok(out) = run_ok(self.runner, &cmd).await else {
+            return false;
+        };
+        let Some(expires) = plist_date(&out.stdout, "ExpirationDate") else {
+            return false;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let horizon = iso_utc(now + self.cfg.renew_profile_days * 86_400);
+        expires <= horizon
     }
 
     async fn build(
@@ -321,6 +375,55 @@ impl<'a> Xcode<'a> {
             "See the `error:` lines above.",
         ))
     }
+}
+
+/// Drops a cached build so the next `prepare` builds (and signs) again.
+/// Returns whether there was one.
+fn invalidate(derived: &Path) -> bool {
+    std::fs::remove_dir_all(derived.join("Build").join("Products")).is_ok()
+}
+
+/// `Build/Products/<config>-iphoneos/WebDriverAgentRunner-Runner.app/embedded.mobileprovision`.
+fn embedded_profile(derived: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(derived.join("Build").join("Products"))
+        .ok()?
+        .flatten()
+        .map(|e| {
+            e.path()
+                .join("WebDriverAgentRunner-Runner.app")
+                .join("embedded.mobileprovision")
+        })
+        .find(|p| p.is_file())
+}
+
+/// The `<date>` value following `<key>{key}</key>` in an XML plist.
+fn plist_date(plist: &str, key: &str) -> Option<String> {
+    let rest = &plist[plist.find(&format!("<key>{key}</key>"))?..];
+    let start = rest.find("<date>")? + "<date>".len();
+    let end = rest[start..].find("</date>")?;
+    Some(rest[start..start + end].trim().to_string())
+}
+
+/// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (the plist date format, which
+/// sorts as text).
+fn iso_utc(secs: u64) -> String {
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 fn find_xctestrun(derived: &Path) -> Option<PathBuf> {
@@ -586,5 +689,50 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(e.message.contains("SHA-256 mismatch"), "{}", e.message);
         assert_eq!(std::fs::read_dir(cache.join("src")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn plist_dates_and_iso_time() {
+        let plist = "<dict><key>CreationDate</key><date>2026-01-01T00:00:00Z</date>\n<key>ExpirationDate</key>\n<date>2026-12-24T03:44:54Z</date></dict>";
+        assert_eq!(
+            plist_date(plist, "ExpirationDate").unwrap(),
+            "2026-12-24T03:44:54Z"
+        );
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(1_798_083_894), "2026-12-24T03:44:54Z");
+        assert_eq!(iso_utc(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn a_profile_expiring_soon_is_re_signed_before_launch() {
+        let expires = Arc::new(Mutex::new(String::from("2999-01-01T00:00:00Z")));
+        let e2 = expires.clone();
+        let runner = FakeRunner::new(move |c| {
+            if c.program == "security" {
+                return Ok(Output::ok(format!(
+                    "<plist><dict><key>ExpirationDate</key><date>{}</date></dict></plist>",
+                    e2.lock().unwrap()
+                )));
+            }
+            let out = xcode_response(c, None);
+            if c.args.first().map(String::as_str) == Some("build-for-testing") {
+                let i = c.args.iter().position(|a| a == "-derivedDataPath").unwrap();
+                let app = Path::new(&c.args[i + 1])
+                    .join("Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app");
+                std::fs::create_dir_all(&app).unwrap();
+                std::fs::write(app.join("embedded.mobileprovision"), "p").unwrap();
+            }
+            out
+        });
+        let p = XcodebuildProvisioner::new(cfg(), Arc::new(runner.clone()));
+        p.prepare(&device()).await.unwrap();
+        p.prepare(&device()).await.unwrap();
+        assert_eq!(builds(&runner).len(), 1, "a valid profile is reused");
+        *expires.lock().unwrap() = "2001-01-01T00:00:00Z".into();
+        p.prepare(&device()).await.unwrap();
+        assert_eq!(builds(&runner).len(), 2, "an expiring profile is re-signed");
+        // And invalidate() drops the build for the expired-at-launch path.
+        assert!(p.invalidate(&device()).await);
+        assert!(!p.invalidate(&device()).await);
     }
 }

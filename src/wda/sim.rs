@@ -18,7 +18,7 @@ const APP: &str = "WebDriverAgentRunner-Runner.app";
 pub async fn prepare(cfg: &WdaConfig, runner: &dyn CommandRunner, target: &Target) -> Result<Cmd> {
     match &cfg.sim_prebuilt_zip {
         Some(zip) => prebuilt(cfg, runner, target, zip).await,
-        None => Xcode::new(cfg, runner).prepare(target, None).await,
+        None => Ok(Xcode::new(cfg, runner).prepare(target, None).await?.0),
     }
 }
 

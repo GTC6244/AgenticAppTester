@@ -15,6 +15,8 @@ use crate::config::{AndroidConfig, IosConfig, expand};
 use crate::error::{Result, ToolError, code};
 use crate::helper::HelperClient;
 use crate::runner::{Background, Cmd, CommandRunner};
+use crate::unlock::Pin;
+use crate::unlock::esp32::Esp32PinUnlocker;
 use crate::wda::{Target, WdaProvisioner};
 
 use adb::{Adb, UIA2_SERVER_PKG, UIA2_TEST_PKG};
@@ -170,6 +172,8 @@ pub struct IosTransport {
     /// Builds / installs / launches WDA when `/status` fails (`[ios.wda]`).
     /// `None` keeps the `wda_launch_command` behaviour.
     pub provisioner: Option<Arc<dyn WdaProvisioner>>,
+    /// Unlocks the phone when XCTest reports it locked (configured PIN).
+    pub locked_unlock: Option<(Arc<Esp32PinUnlocker>, Pin)>,
 }
 
 impl IosTransport {
@@ -218,7 +222,27 @@ impl IosTransport {
                 },
             };
             let timeout = Duration::from_secs(self.cfg.wda.launch_timeout_secs);
-            return match p.ensure_running(&target, &client, timeout, self.poll).await {
+            let mut launched = p.ensure_running(&target, &client, timeout, self.poll).await;
+            if let (Err(e), Some((unlocker, pin))) = (&launched, &self.locked_unlock)
+                && e.code == code::DEVICE_LOCKED
+            {
+                // XCTest says the phone is locked, so the lock screen has
+                // focus: unlock with the configured passcode and retry once.
+                tracing::info!(
+                    udid,
+                    "device locked during XCTest launch; unlocking with the ESP32 keyboard"
+                );
+                launched = match unlocker.unlock_reported_locked(pin).await {
+                    Ok(()) => p.ensure_running(&target, &client, timeout, self.poll).await,
+                    Err(u) => {
+                        let mut e = e.clone();
+                        e.message =
+                            format!("{}\n(automatic unlock failed: {})", e.message, u.message);
+                        Err(e)
+                    }
+                };
+            }
+            return match launched {
                 Ok(child) => {
                     procs.helper = Some(child);
                     procs.wda_port = simulator.then_some(host_port);
@@ -412,6 +436,7 @@ mod tests {
             poll: Duration::from_millis(10),
             forward_grace: Duration::from_millis(50),
             provisioner: None,
+            locked_unlock: None,
         };
         let mut procs = HelperProcesses::default();
         let c = t.setup("UDID-1", port, true, &mut procs).await.unwrap();
@@ -438,6 +463,7 @@ mod tests {
             poll: Duration::from_millis(5),
             forward_grace: Duration::from_millis(5),
             provisioner: None,
+            locked_unlock: None,
         };
         let e = t
             .setup("U", port, true, &mut HelperProcesses::default())
@@ -461,20 +487,6 @@ mod tests {
         );
     }
 
-    /// `/status` answers only once WDA has been launched.
-    struct Gate(Arc<std::sync::atomic::AtomicBool>);
-
-    impl wiremock::Respond for Gate {
-        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
-            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"value": {"ready": true}}))
-            } else {
-                ResponseTemplate::new(503)
-            }
-        }
-    }
-
     #[tokio::test]
     async fn ios_provisioner_builds_once_and_relaunches_without_rebuilding() {
         use crate::config::{WdaBackend, WdaConfig};
@@ -485,7 +497,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/status"))
-            .respond_with(Gate(up.clone()))
+            .respond_with(crate::wda::tests::Gate(up.clone()))
             .mount(&server)
             .await;
         let port = server.address().port();
@@ -505,13 +517,15 @@ mod tests {
             ..Default::default()
         };
         let runner_arc: Arc<dyn CommandRunner> = Arc::new(runner.clone());
+        let cfg = IosConfig {
+            wda,
+            ..Default::default()
+        };
         let t = IosTransport {
             runner: runner_arc.clone(),
-            provisioner: crate::wda::from_config(&wda, runner_arc),
-            cfg: IosConfig {
-                wda,
-                ..Default::default()
-            },
+            provisioner: crate::wda::from_config(&cfg, runner_arc),
+            locked_unlock: None,
+            cfg,
             poll: Duration::from_millis(5),
             forward_grace: Duration::from_millis(20),
         };
@@ -578,6 +592,7 @@ mod tests {
             poll: Duration::from_millis(5),
             forward_grace: Duration::from_millis(5),
             provisioner: None,
+            locked_unlock: None,
         };
         let target = Target {
             udid: "SIM-1".into(),
@@ -597,5 +612,105 @@ mod tests {
             ["xcrun simctl terminate SIM-1 com.facebook.WebDriverAgentRunner.xctrunner"]
         );
         assert!(procs.wda_port.is_none() && procs.helper_stop.is_none());
+    }
+
+    #[tokio::test]
+    async fn locked_phone_is_unlocked_with_the_configured_pin_and_wda_relaunched() {
+        use crate::config::{WdaBackend, WdaConfig};
+        use crate::wda::xcode::tests::{wda_checkout, xcode_response};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let up = Arc::new(AtomicBool::new(false));
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/status"))
+            .respond_with(crate::wda::tests::Gate(up.clone()))
+            .mount(&server)
+            .await;
+        let (up2, unlocked2, unlocked3) = (up.clone(), unlocked.clone(), unlocked.clone());
+        let runner = FakeRunner::new(move |c| {
+            if c.program == "bt-kbd" {
+                if c.args.iter().any(|a| a == "type") {
+                    assert_eq!(c.stdin.as_deref(), Some("123456"));
+                    unlocked2.store(true, Ordering::SeqCst);
+                }
+                return Ok(Output::ok("connected\n"));
+            }
+            xcode_response(c, None)
+        })
+        .with_spawn(move |c| {
+            if c.program != "xcodebuild" {
+                return (String::new(), None);
+            }
+            if unlocked3.load(Ordering::SeqCst) {
+                up2.store(true, Ordering::SeqCst);
+                (String::new(), None)
+            } else {
+                (
+                    include_str!("../wda/fixtures/xcodebuild_device_locked.txt").into(),
+                    None,
+                )
+            }
+        });
+        let cfg = IosConfig {
+            wda: WdaConfig {
+                provisioner: WdaBackend::Xcodebuild,
+                project_dir: Some(wda_checkout()),
+                cache_dir: Some(crate::lease::tests::temp_dir()),
+                team_id: Some("TEAM123456".into()),
+                bundle_id: Some("com.example.WebDriverAgentRunner".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let runner_arc: Arc<dyn CommandRunner> = Arc::new(runner.clone());
+        let unlocker = Esp32PinUnlocker {
+            runner: runner_arc.clone(),
+            bt_kbd: "bt-kbd".into(),
+            serial_port: None,
+            type_timeout_secs: 10,
+            alphanumeric: false,
+            step_delay: Duration::ZERO,
+            wake: crate::config::IosWake::KeySpace,
+            wda: None,
+        };
+        let mut t = IosTransport {
+            runner: runner_arc.clone(),
+            provisioner: crate::wda::from_config(&cfg, runner_arc),
+            locked_unlock: None,
+            cfg,
+            poll: Duration::from_millis(5),
+            forward_grace: Duration::from_millis(20),
+        };
+        let port = server.address().port();
+
+        // Without a PIN: a clear device_locked error, nothing typed.
+        let e = t
+            .setup("00008030-0001", port, true, &mut HelperProcesses::default())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code::DEVICE_LOCKED);
+        assert!(runner.lines().iter().all(|l| !l.starts_with("bt-kbd")));
+
+        t.locked_unlock = Some((Arc::new(unlocker), Pin::new("123456").unwrap()));
+        let mut procs = HelperProcesses::default();
+        t.setup("00008030-0001", port, true, &mut procs)
+            .await
+            .unwrap();
+        assert!(procs.helper.is_some());
+        let kbd: Vec<String> = runner
+            .lines()
+            .into_iter()
+            .filter(|l| l.starts_with("bt-kbd"))
+            .collect();
+        assert_eq!(
+            kbd,
+            [
+                "bt-kbd status",
+                "bt-kbd key space",
+                "bt-kbd --timeout 10 type -"
+            ]
+        );
     }
 }

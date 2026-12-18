@@ -211,8 +211,10 @@ impl Default for IosConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WdaBackend {
-    /// No provisioning: WDA is started by hand or by `ios.wda_launch_command`.
+    /// `xcodebuild` on macOS unless `ios.wda_launch_command` is set; else `none`.
     #[default]
+    Auto,
+    /// No provisioning: WDA is started by hand or by `ios.wda_launch_command`.
     None,
     /// `xcodebuild build-for-testing` once, then `test-without-building` (macOS).
     Xcodebuild,
@@ -253,6 +255,9 @@ pub struct WdaConfig {
     /// so Xcode may create profiles and register the device.
     pub allow_provisioning_updates: bool,
     pub build_timeout_secs: u64,
+    /// Rebuild (re-sign) a cached build whose provisioning profile expires
+    /// within this many days. Free accounts' profiles last 7 days.
+    pub renew_profile_days: u64,
     /// How long to wait for a freshly launched WDA to answer `/status`
     /// (includes installing it on the device).
     pub launch_timeout_secs: u64,
@@ -277,7 +282,7 @@ pub struct WdaConfig {
 impl Default for WdaConfig {
     fn default() -> Self {
         Self {
-            provisioner: WdaBackend::None,
+            provisioner: WdaBackend::Auto,
             version: WDA_VERSION.into(),
             source_sha256: None,
             project_dir: None,
@@ -287,6 +292,7 @@ impl Default for WdaConfig {
             code_sign_identity: "Apple Development".into(),
             allow_provisioning_updates: false,
             build_timeout_secs: 1800,
+            renew_profile_days: 2,
             launch_timeout_secs: 180,
             xcodebuild: "xcodebuild".into(),
             keychain_path: None,
@@ -302,6 +308,19 @@ impl Default for WdaConfig {
 }
 
 impl WdaConfig {
+    /// The backend in effect: `auto` is `xcodebuild` on macOS (Xcode reaches
+    /// iOS 17+ devices through CoreDevice, no tunnel daemon needed), unless a
+    /// `wda_launch_command` is configured.
+    pub fn backend(&self, wda_launch_command: &[String]) -> WdaBackend {
+        match self.provisioner {
+            WdaBackend::Auto if cfg!(target_os = "macos") && wda_launch_command.is_empty() => {
+                WdaBackend::Xcodebuild
+            }
+            WdaBackend::Auto => WdaBackend::None,
+            b => b,
+        }
+    }
+
     pub fn cache(&self) -> PathBuf {
         self.cache_dir.clone().unwrap_or_else(default_cache_dir)
     }
@@ -479,7 +498,14 @@ mod tests {
     #[test]
     fn parses_wda_provisioning() {
         let cfg = Config::default();
-        assert_eq!(cfg.ios.wda.provisioner, WdaBackend::None);
+        assert_eq!(cfg.ios.wda.provisioner, WdaBackend::Auto);
+        let want = if cfg!(target_os = "macos") {
+            WdaBackend::Xcodebuild
+        } else {
+            WdaBackend::None
+        };
+        assert_eq!(cfg.ios.wda.backend(&[]), want);
+        assert_eq!(cfg.ios.wda.backend(&["ios".into()]), WdaBackend::None);
         assert_eq!(cfg.ios.wda.source_hash(), WDA_SOURCE_SHA256);
         let cfg = Config::parse(
             r#"

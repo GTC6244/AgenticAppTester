@@ -69,8 +69,9 @@ impl GoIosProvisioner {
             ),
         )
         .with_hint(format!(
-            "In a separate terminal run `sudo {ios} tunnel start --udid={udid}` and leave it running, then call \
-             start_session again. This server never runs sudo itself."
+            "One-time setup: run `sudo {ios} tunnel start --udid={udid}` as a service that stays up (launchd on \
+             macOS, systemd on Linux; see the README), or use ios.wda.provisioner = \"xcodebuild\" on macOS, which \
+             needs no tunnel. This server never runs sudo itself."
         )))
     }
 

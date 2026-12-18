@@ -121,7 +121,7 @@ impl Engine {
             leases,
             device_leases: Mutex::new(HashMap::new()),
             client: Mutex::new(None),
-            wda: crate::wda::from_config(&cfg.ios.wda, runner.clone()),
+            wda: crate::wda::from_config(&cfg.ios, runner.clone()),
             cfg,
             runner,
             sessions: Mutex::new(HashMap::new()),
@@ -530,7 +530,8 @@ impl Engine {
                             .then_some(self.cfg.ios.wda_device_port)
                     });
                     let host_port = self.ios_ports.allocate(&device, preferred).await?;
-                    let t = self.ios_transport();
+                    let mut t = self.ios_transport();
+                    t.locked_unlock = self.ios_launch_unlock(&device);
                     let client = match t.setup(&device, host_port, launch_helper, &mut procs).await
                     {
                         Ok(c) => c,
@@ -988,7 +989,15 @@ impl Engine {
             poll: self.poll,
             forward_grace: self.forward_grace,
             provisioner: self.wda.clone(),
+            locked_unlock: None,
         }
+    }
+
+    /// The ESP32 unlocker plus the configured PIN, used when XCTest reports
+    /// the phone locked while launching WDA (no PIN configured = none).
+    fn ios_launch_unlock(&self, udid: &str) -> Option<(Arc<Esp32PinUnlocker>, Pin)> {
+        let pin = Pin::new(self.cfg.device(udid).pin?).ok()?;
+        Some((Arc::new(self.ios_unlocker(udid, None)), pin))
     }
 
     pub async fn end_session(&self, device: Option<&str>, stop_helper: bool) -> Result<Value> {
@@ -1445,6 +1454,9 @@ mod tests {
         let mut cfg = Config::default();
         cfg.lease.state_dir = Some(crate::lease::tests::temp_dir());
         cfg.flutter.discovery_timeout_ms = 300;
+        // These tests cover the unprovisioned WDA paths (see crate::wda).
+        cfg.ios.wda.provisioner = crate::config::WdaBackend::None;
+        cfg.ios.wda.cache_dir = Some(crate::lease::tests::temp_dir());
         cfg
     }
 

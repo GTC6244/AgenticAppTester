@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
-use crate::config::{WdaBackend, WdaConfig};
+use crate::config::{IosConfig, WdaBackend};
 use crate::error::{Result, ToolError, code};
 use crate::helper::HelperClient;
 use crate::runner::{Background, Cmd, CommandRunner};
@@ -57,10 +57,34 @@ pub trait WdaProvisioner: Send + Sync {
         target.simulator.then(|| sim::stop_command(target))
     }
 
+    /// Drops a cached build for `target` so the next `prepare` rebuilds and
+    /// re-signs it. Returns whether there was one.
+    async fn invalidate(&self, _target: &Target) -> bool {
+        false
+    }
+
     /// Builds / installs WDA if needed, launches it and waits until `client`
     /// answers `/status`. Returns the running child; on failure it is killed
-    /// and the error carries its last output lines.
+    /// and the error carries its last output lines. An expired profile is
+    /// handled without a human: the build is dropped and redone once.
     async fn ensure_running(
+        &self,
+        target: &Target,
+        client: &HelperClient,
+        timeout: Duration,
+        poll: Duration,
+    ) -> Result<Box<dyn Background>> {
+        match self.launch(target, client, timeout, poll).await {
+            Err(e) if e.code == code::PROFILE_EXPIRED && self.invalidate(target).await => {
+                tracing::warn!("WebDriverAgent's profile expired; rebuilding and relaunching");
+                self.launch(target, client, timeout, poll).await
+            }
+            r => r,
+        }
+    }
+
+    /// One `prepare` + launch + wait for `/status`.
+    async fn launch(
         &self,
         target: &Target,
         client: &HelperClient,
@@ -111,11 +135,12 @@ pub trait WdaProvisioner: Send + Sync {
 
 /// The configured provisioner, if provisioning is enabled.
 pub fn from_config(
-    cfg: &WdaConfig,
+    ios: &IosConfig,
     runner: Arc<dyn CommandRunner>,
 ) -> Option<Arc<dyn WdaProvisioner>> {
-    match cfg.provisioner {
-        WdaBackend::None => None,
+    let cfg = &ios.wda;
+    match cfg.backend(&ios.wda_launch_command) {
+        WdaBackend::None | WdaBackend::Auto => None,
         WdaBackend::Xcodebuild => Some(Arc::new(XcodebuildProvisioner::new(cfg.clone(), runner))),
         WdaBackend::GoIos => Some(Arc::new(GoIosProvisioner::new(cfg.clone(), runner))),
     }
@@ -226,6 +251,20 @@ pub(crate) mod tests {
             .port()
     }
 
+    /// `/status` answers only while the flag is set.
+    pub struct Gate(pub Arc<std::sync::atomic::AtomicBool>);
+
+    impl wiremock::Respond for Gate {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"value": {"ready": true}}))
+            } else {
+                ResponseTemplate::new(503)
+            }
+        }
+    }
+
     /// Launches `echo`; tests script the child via `FakeRunner::with_spawn`.
     struct Echo(FakeRunner);
 
@@ -333,11 +372,73 @@ pub(crate) mod tests {
     #[test]
     fn disabled_means_no_provisioner() {
         let r: Arc<dyn CommandRunner> = Arc::new(FakeRunner::default());
-        assert!(from_config(&WdaConfig::default(), r.clone()).is_none());
-        let cfg = WdaConfig {
-            provisioner: WdaBackend::GoIos,
-            ..Default::default()
+        let mut ios = IosConfig::default();
+        ios.wda.provisioner = WdaBackend::None;
+        assert!(from_config(&ios, r.clone()).is_none());
+        ios.wda.provisioner = WdaBackend::Auto;
+        ios.wda_launch_command = vec!["ios".into(), "runwda".into()];
+        assert!(from_config(&ios, r.clone()).is_none());
+        ios.wda.provisioner = WdaBackend::GoIos;
+        assert_eq!(from_config(&ios, r).unwrap().name(), "go-ios");
+    }
+
+    /// Fails once with an expired profile, then works after `invalidate`.
+    struct Expiring {
+        runner: FakeRunner,
+        invalidated: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl WdaProvisioner for Expiring {
+        fn name(&self) -> &'static str {
+            "expiring"
+        }
+        fn runner(&self) -> &dyn CommandRunner {
+            &self.runner
+        }
+        async fn prepare(&self, _: &Target) -> Result<Cmd> {
+            let fresh = self.invalidated.load(std::sync::atomic::Ordering::SeqCst);
+            Ok(Cmd::new("wda", [if fresh { "fresh" } else { "stale" }]))
+        }
+        async fn invalidate(&self, _: &Target) -> bool {
+            self.invalidated
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_profile_is_rebuilt_and_relaunched_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let up = Arc::new(AtomicBool::new(false));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/status"))
+            .respond_with(Gate(up.clone()))
+            .mount(&server)
+            .await;
+        let up2 = up.clone();
+        let runner = FakeRunner::default().with_spawn(move |c| {
+            if c.args[0] == "fresh" {
+                up2.store(true, Ordering::SeqCst);
+                (String::new(), None)
+            } else {
+                (
+                    include_str!("fixtures/xcodebuild_profile_expired.txt").into(),
+                    Some(65),
+                )
+            }
+        });
+        let p = Expiring {
+            runner: runner.clone(),
+            invalidated: AtomicBool::new(false),
         };
-        assert_eq!(from_config(&cfg, r).unwrap().name(), "go-ios");
+        let client = HelperClient::for_port(server.address().port());
+        let child = p
+            .ensure_running(&target(), &client, Duration::from_secs(5), POLL)
+            .await
+            .unwrap();
+        assert_eq!(child.description(), "wda fresh");
+        assert_eq!(runner.spawn_lines(), ["wda stale", "wda fresh"]);
     }
 }

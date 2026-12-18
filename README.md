@@ -78,8 +78,9 @@ claude mcp add app-tester -- /path/to/agentic-app-tester --config ~/.config/agen
 
 ### iOS: WebDriverAgent
 
-`start_session` can build, sign, install and launch WDA for you: see
-[WebDriverAgent provisioning](#webdriveragent-provisioning). Without `[ios.wda]` it is manual:
+On macOS, `start_session` builds, signs, installs and launches WDA for you: see
+[WebDriverAgent provisioning](#webdriveragent-provisioning). To manage WDA yourself, set
+`ios.wda.provisioner = "none"` (or set `ios.wda_launch_command`):
 
 1. Clone [WebDriverAgent](https://github.com/appium/WebDriverAgent) (v16.x), open `WebDriverAgent.xcodeproj`, set
    your team and a unique bundle id for `WebDriverAgentRunner`, then build for testing:
@@ -133,11 +134,17 @@ On Android, `unlock_device` uses adb with a short delay between steps, because t
 
 ## WebDriverAgent provisioning
 
-With `[ios.wda] provisioner = "xcodebuild"` or `"go_ios"`, `start_session` builds, signs, installs and launches
-WebDriverAgent (WDA) when the forwarded `/status` does not answer. It then waits up to `launch_timeout_secs` for WDA
-to come up. WDA runs as a child of the server and is recorded in the device lease, so if the server crashes, the next
-server stops it. The child's last 200 output lines are kept, and an error includes the tail. Without `[ios.wda]`
-(the default), the behaviour is unchanged: `ios.wda_launch_command` or a WDA you started yourself.
+When the forwarded `/status` does not answer, `start_session` builds, signs, installs and launches WebDriverAgent
+(WDA). It then waits up to `launch_timeout_secs` for WDA to come up. WDA runs as a child of the server and is recorded
+in the device lease, so if the server crashes, the next server stops it. The child's last 200 output lines are kept,
+and an error includes the tail.
+
+The goal is **one-time setup, then unattended**: after the [checklist](#one-time-setup-then-unattended) below, no
+session needs a human.
+
+- `provisioner = "auto"` (the default) uses `xcodebuild` on macOS, unless you set `ios.wda_launch_command`.
+- `"none"` keeps the manual behaviour: `ios.wda_launch_command`, or a WDA you started yourself.
+- `"go_ios"` is opt-in.
 
 WDA itself comes from the [appium/WebDriverAgent](https://github.com/appium/WebDriverAgent) releases (pinned:
 v16.15.3). The source is downloaded once into the cache and checked against a pinned SHA-256, unless you point
@@ -150,7 +157,7 @@ v16.15.3). The source is downloaded once into the cache and checked against a pi
 
 ```toml
 [ios.wda]
-provisioner = "xcodebuild"            # "none" (default), "xcodebuild" or "go_ios"
+provisioner = "auto"                  # default: "xcodebuild" on macOS unless wda_launch_command is set; or "none" / "go_ios"
 team_id = "A1B2C3D4E5"                # your team ID: the OU of the certificate (see below)
 bundle_id = "com.yourname.WebDriverAgentRunner"   # unique to you; the runner app is <bundle_id>.xctrunner
 allow_provisioning_updates = false    # true: xcodebuild may create profiles and register the device
@@ -160,6 +167,7 @@ allow_provisioning_updates = false    # true: xcodebuild may create profiles and
 # project_dir = "/path/WebDriverAgent"  # use your own checkout instead of downloading
 # cache_dir = "/path"                 # default: ~/Library/Caches/agentic-app-tester/wda ($XDG_CACHE_HOME, ~/.cache)
 # build_timeout_secs = 1800
+# renew_profile_days = 2              # re-sign a cached build whose profile expires within this many days
 # launch_timeout_secs = 180
 # keychain_path = "/path/ci.keychain-db"   # unlocked before each build (CI)
 # keychain_password_env = "AAT_KEYCHAIN_PASSWORD"
@@ -175,6 +183,19 @@ allow_provisioning_updates = false    # true: xcodebuild may create profiles and
 and device, under `<cache_dir>/derived/`. Later sessions only run `test-without-building`, so they don't rebuild.
 After upgrading Xcode or changing the team or bundle ID, it builds again. The `go_ios` backend installs WDA only
 when `ios apps` does not list `<bundle_id>.xctrunner`. To force a rebuild, delete the cache directory.
+
+**Nothing expires on you.**
+
+- Before reusing a build, the server reads the `ExpirationDate` of its embedded profile. If the profile expires
+  within `renew_profile_days`, it rebuilds, which re-signs WDA. With `allow_provisioning_updates`, Xcode fetches a
+  fresh profile, which is what free 7-day accounts need.
+- If a launch still fails with `profile_expired`, the build is dropped and the server rebuilds and relaunches
+  once, by itself.
+
+**Locked phones are unlocked.** XCTest can't launch WDA on a locked phone. If `devices."<udid>".pin` is set and
+the [ESP32 keyboard](#ios-pin-entry-esp32-bluetooth-keyboard) is paired, the server unlocks the phone when xcodebuild
+reports "Unlock … to Continue", and launches WDA again. It does this only after that report, which means the lock
+screen has focus, so the passcode can't end up in an app's text field. Without a PIN you get `device_locked`.
 
 **Simulators** are detected through `xcrun simctl list devices` and need no signing settings. With
 `sim_prebuilt_zip` (the `WebDriverAgentRunner-Build-Sim-<arch>.zip` release asset), WDA is installed with
@@ -199,17 +220,56 @@ Every failure is a `transport` error with a hint. Known causes get their own `co
 | `profile_expired` | The profile expired (7 days on a free account) | Rebuild with `allow_provisioning_updates = true`, or download a new profile, then delete the cache |
 | `developer_cert_not_trusted` | The iPhone does not trust your developer certificate yet | On the device: Settings > General > VPN & Device Management > your certificate > Trust |
 | `tunnel_missing` | iOS 17+ with `go_ios`, and the go-ios tunnel agent has no tunnel for the device | Run the command from the hint, `sudo ios tunnel start --udid=<UDID>`, in another terminal. The server never runs `sudo`. |
-| `device_locked` | The phone was locked when XCTest launched WDA | Unlock it (by hand, or `bt-kbd key space` + passcode) and call `start_session` again |
+| `device_locked` | The phone was locked when XCTest launched WDA, and it could not be unlocked automatically | Configure the PIN and the ESP32 keyboard (it then unlocks the phone itself), or unlock it and call `start_session` again |
 | `wda_not_configured` | A required setting or environment variable is missing | See the message |
 | `wda_build_failed` / `wda_install_failed` / `helper_start_failed` | Something else | The message includes the `error:` lines and the last output lines |
+
+### One-time setup, then unattended
+
+Do these once per Mac and phone. After that, `start_session` needs nobody.
+
+1. **Xcode**: install it and sign in to your Apple account (Xcode > Settings > Accounts). Set `team_id` and a
+   unique `bundle_id`, and set `allow_provisioning_updates = true` so Xcode can create and renew profiles and
+   register new devices.
+2. **Phone**: pair it with the Mac and tap "Trust This Computer". Turn on Developer Mode (Settings > Privacy &
+   Security > Developer Mode).
+3. **First `start_session`**: it builds, signs and installs WDA. If it fails with `developer_cert_not_trusted`,
+   trust your certificate on the phone (Settings > General > VPN & Device Management > your developer app
+   certificate > Trust) and call `start_session` again. The certificate stays trusted for later builds by the same
+   team.
+4. **Locked phones**: pair the [ESP32 keyboard](#ios-pin-entry-esp32-bluetooth-keyboard) and set
+   `devices."<udid>".pin`, so a locked phone is unlocked without you.
+5. **CI or headless Macs**: set up the signing keychain (see "CI keychains" below).
+6. **go-ios only** (`provisioner = "go_ios"`, iOS 17+): the tunnel agent must always be running, so install it as
+   a service. On macOS, save this as `/Library/LaunchDaemons/com.github.danielpaulus.go-ios-tunnel.plist`, then run
+   `sudo launchctl bootstrap system /Library/LaunchDaemons/com.github.danielpaulus.go-ios-tunnel.plist`:
+
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>Label</key><string>com.github.danielpaulus.go-ios-tunnel</string>
+     <key>ProgramArguments</key>
+     <array><string>/usr/local/bin/ios</string><string>tunnel</string><string>start</string></array>
+     <key>RunAtLoad</key><true/>
+     <key>KeepAlive</key><true/>
+     <key>StandardErrorPath</key><string>/var/log/go-ios-tunnel.log</string>
+   </dict>
+   </plist>
+   ```
+
+   On Linux, use a systemd unit with `ExecStart=/usr/local/bin/ios tunnel start` and `Restart=always`. The server
+   checks for the agent with `ios tunnel ls` and returns `tunnel_missing` if it is not running. It never starts
+   the agent or runs `sudo` itself. The `xcodebuild` backend needs none of this.
 
 ### Setting up signing
 
 - **Paid vs free accounts.** A paid Apple Developer Program membership gets one-year profiles, and Xcode
   renews them for you. A free ("Personal Team") account works, but its profiles expire after **7 days**,
-  and a free team can only create a few App IDs per week. Expect `profile_expired` every week. With
-  `allow_provisioning_updates = true`, delete the cache directory and Xcode creates a new profile on the next
-  build.
+  and a free team can only create a few App IDs per week. With `allow_provisioning_updates = true`, the server
+  re-signs WDA before its profile runs out (`renew_profile_days`), so the weekly expiry needs no action. Without
+  it, install a fresh profile by hand each week.
 - **Team ID.** Use the team's ID: the `OU` of your certificate, shown by
   `security find-certificate -c "Apple Development" -p | openssl x509 -noout -subject`. The ID in parentheses in
   the certificate's name ("Apple Development: Jane Doe (X1Y2Z3)") is your personal ID, which is not the same as
