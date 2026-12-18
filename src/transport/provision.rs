@@ -478,7 +478,8 @@ async fn read(path: &Path) -> Result<Vec<u8>> {
 
 const OEM_HINT: &str = "The device blocked the install from adb. Xiaomi (MIUI/HyperOS): Developer options -> \
      enable \"Install via USB\" (needs a Mi account; sometimes a SIM) and \"USB debugging (Security settings)\", \
-     then accept the prompt on the phone. OPPO/realme/OnePlus (ColorOS): Developer options -> disable \
+     then unlock the phone and tap Install on the prompt for each APK within ~10 s (\"always allow\" \
+     is reset when the helper is reinstalled; an untapped prompt fails as INSTALL_FAILED_USER_RESTRICTED). OPPO/realme/OnePlus (ColorOS): Developer options -> disable \
      \"Permission monitoring\" and enable \"Install via USB\". vivo: enable \"Install via USB\". Then call \
      start_session again.";
 

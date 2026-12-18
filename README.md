@@ -95,9 +95,11 @@ above applies. Otherwise they are treated as a custom build and installed only w
 the fix:
 
 - **Xiaomi (MIUI/HyperOS):** in Developer options, enable **Install via USB** (needs a Mi account sign-in,
-  sometimes a SIM) and **USB debugging (Security settings)**. MIUI may show an on-device confirmation for each
-  `adb install`; accept it (or tap "always allow"). A declined or unconfirmed prompt shows up as
-  `INSTALL_FAILED_USER_RESTRICTED` or `INSTALL_FAILED_ABORTED`.
+  sometimes a SIM) and **USB debugging (Security settings)**. MIUI shows an on-device confirmation for each
+  `adb install`. The per-app "always allow" does not survive an uninstall, so replacing the helper (which
+  uninstalls both packages first) prompts again, once per APK. If nobody taps Install within about 14 s, the
+  install fails with `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user` (seen on MIUI, API 31), and
+  the device is left without the helper. Unlock the phone, keep it in reach, and call `start_session` again.
 - **OPPO/realme/OnePlus (ColorOS):** disable **Permission monitoring** and enable **Install via USB**.
   **vivo:** enable **Install via USB**.
 - **Play Protect / package verification** (`INSTALL_FAILED_VERIFICATION_*`): approve the prompt, or turn off
