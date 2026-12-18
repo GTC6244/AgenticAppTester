@@ -291,10 +291,10 @@ top of it, over the Dart VM service. Neither one modifies the app.
 
 | Approach | App code change | Build mode | What you get |
 |---|---|---|---|
-| Native semantics (UiA2 / WDA) | none (`Semantics(identifier:)` helps) | any, including release | semantics nodes only |
+| Native semantics (UiA2 helper / WebDriverAgent) | none (`Semantics(identifier:)` helps) | any, including release | semantics nodes only |
 | **VM service + inspector (Tier 1, default)** | **none** | **debug** (profile: frame events only) | full widget tree: types, keys, text, global rects; `flutter_*` finders; frame-based `wait_for_idle` |
 | `ext.flutter.driver` (Tier 2, opt-in) | `enableFlutterDriverExtension()` in a test entry point | debug / profile | adds driver waits (`waitUntilNoTransientCallbacks`) and taps by finder |
-| In-app server (appium-flutter-integration-driver) | dev dependency + test entry point | debug / profile / release | not supported here |
+| In-app server ([appium-flutter-integration-driver](https://github.com/AppiumTestDistribution/appium-flutter-integration-driver)) | dev dependency + test entry point | debug / profile / release | not supported here |
 
 Only Tier 1 keeps "the app under test is never modified" fully: any debug build exposes a VM service, and
 Flutter registers the widget-inspector extensions on it (in debug mode only). Release builds have no VM service
@@ -342,7 +342,7 @@ needs a test entry point, which is a different build of the app, so it is off un
    tree and returns `flutter:<n>:<i>` element IDs with type, key, text and rect. They are ephemeral, like native
    IDs: any later tree read makes them stale.
 6. **Actions go through the native driver.** `tap` / `long_press` on a `flutter:` ID is a coordinate tap at the
-   center of the widget's rect, via UiAutomator2 / WDA. `type_text` taps the widget, then types into the focused
+   center of the widget's rect, via the UiA2 helper / WebDriverAgent. `type_text` taps the widget, then types into the focused
    field. Tier 1 never injects input through Dart. (With Tier 2 on, a tap on an unambiguous hit uses the driver's
    `tap` by finder.)
 7. **Idle.** `wait_for_idle` returns once no `Flutter.Frame` event arrived for `quiet_ms` (Tier 2 first runs

@@ -90,7 +90,7 @@ pub struct UiTreeArgs {
     /// Only return nodes matching this locator (id, accessibility_id, text, class).
     pub filter_by: Option<Locator>,
     pub filter_value: Option<String>,
-    /// native (default): UiAutomator2 / WDA tree. flutter: widget tree from the
+    /// native (default): UiA2 helper / WebDriverAgent tree. flutter: widget tree from the
     /// Flutter VM service (debug builds: types, keys, text, global rects);
     /// falls back to native with a note when unavailable.
     pub source: Option<UiSource>,

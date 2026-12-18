@@ -42,7 +42,7 @@ pub struct Session {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UiSource {
-    /// UiAutomator2 / WDA page source (Flutter: semantics nodes only).
+    /// UiA2 helper / WebDriverAgent page source (Flutter: semantics nodes only).
     #[default]
     Native,
     /// Flutter widget tree from the VM service inspector (debug builds);
@@ -591,7 +591,7 @@ impl Engine {
     // ---- Flutter VM service ------------------------------------------------
 
     fn ios_is_simulator(&self) -> bool {
-        // No forwarder = WDA (and the VM service) on the host's loopback.
+        // No forwarder = WebDriverAgent (and the VM service) on the host's loopback.
         self.cfg.ios.forward_command.is_empty()
     }
 
