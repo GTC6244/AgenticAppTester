@@ -170,4 +170,36 @@ mod tests {
         assert_eq!(d[0].model.as_deref(), Some("sdk_gphone64"));
         assert_eq!(d[1].state, "unauthorized");
     }
+
+    #[tokio::test]
+    async fn shell_stdin_sensitive_pipes_the_script_and_redacts() {
+        use crate::runner::fake::FakeRunner;
+
+        let r = FakeRunner::new(|_| Ok(Output::ok("")));
+        let adb = Adb::new(Arc::new(r.clone()), "adb");
+        adb.shell_stdin_sensitive("emu-1", "echo s3cret\nexit\n".into())
+            .await
+            .unwrap();
+        let runs = r.runs.lock().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].program, "adb");
+        assert_eq!(runs[0].args, ["-s", "emu-1", "shell"]);
+        assert_eq!(runs[0].stdin.as_deref(), Some("echo s3cret\nexit\n"));
+        assert!(runs[0].sensitive);
+        assert!(!format!("{:?}", runs[0]).contains("s3cret"));
+    }
+
+    #[tokio::test]
+    async fn shell_stdin_sensitive_failure_hides_command_and_stderr() {
+        use crate::runner::fake::FakeRunner;
+
+        let r = FakeRunner::new(|_| Ok(Output::fail(1, "input: bad s3cret")));
+        let adb = Adb::new(Arc::new(r), "adb");
+        let e = adb
+            .shell_stdin_sensitive("emu-1", "input text s3cret\nexit\n".into())
+            .await
+            .unwrap_err();
+        assert!(!e.message.contains("s3cret"), "{}", e.message);
+        assert!(e.message.contains("exited with 1"), "{}", e.message);
+    }
 }
