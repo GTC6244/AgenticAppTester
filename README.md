@@ -197,8 +197,9 @@ bt-kbd [--port P] shortcut home            # only if the phone is still locked a
 
 On a real iPhone, typing the PIN straight after the wake key lost the first digit (5 of 6 dots), and pressing
 space on the awake lock screen followed by backspaces opened the lock-screen Camera. So before the passcode entry
-is up the server only sends Escape, a lowercase letter or a digit (other wake / prompt keys are refused), and a
-numeric passcode field simply ignores the letter. If the phone is still locked afterwards, Cmd+H returns to the
+is up the server only sends Escape or a lowercase letter (other wake / prompt keys are refused, digits too: one
+would become part of the passcode if the entry were already up), and a numeric passcode field simply ignores the
+letter. For alphanumeric passcodes one backspace per letter key sent clears it again. If the phone is still locked afterwards, Cmd+H returns to the
 lock screen from Camera or any other lock-screen app.
 
 A 4- or 6-digit numeric passcode submits itself on the last digit, so no Return is pressed (after the unlock it
@@ -208,7 +209,10 @@ waits `ios.unlock_step_delay_ms`, then checks the lock state for up to `ios.unlo
 
 The PIN goes over stdin, never in argv. Lock state is read from WDA `/wda/locked` before and after unlocking.
 So on iOS `unlock_device` needs a session (`start_session` works on a locked phone). Without one it refuses with
-`no_session`, rather than typing the passcode blind into whatever app might have focus.
+`no_session`, rather than typing the passcode blind into whatever app might have focus. `unlock_device` and the
+automatic unlock share the failed-attempt guard described under "Locked phones are unlocked" in
+[iOS: WebDriverAgent](#ios-webdriveragent):
+one passcode entry at a time per device, and none after a recent failure.
 
 On Android, `unlock_device` uses adb with a short delay between steps, because typing too fast drops digits:
 `dumpsys window` (to check lock state) → `input keyevent KEYCODE_WAKEUP` → `wm dismiss-keyguard` →
@@ -285,12 +289,15 @@ locked. Xcode also prints that line on an unlocked phone while iOS shows the one
   with devicectl that the phone is now unlocked, and launches WDA again.
 - No passcode is typed when the lock state is unknown (no devicectl, for example with `go_ios` on Linux), so the
   digits never end up in an app.
-- After one failed automatic attempt on a device, no server process types the passcode on that device again
-  until the phone is seen unlocked (a launch succeeds, devicectl reports it unlocked, or `unlock_device` works) or
-  `ios.unlock_failure_cooldown_mins` (60; 0 = no expiry) pass. Repeated wrong passcodes would disable the phone.
-  The failure is kept in `<lease.state_dir>/unlock/<udid>.json` (count, time and reason, never the PIN), so a
-  restarted server remembers it; delete that file to allow another attempt right away. Every failure and its
-  reason is logged to the server log.
+- After one failed attempt on a device (automatic or `unlock_device`), no server process types the passcode on
+  that device again until the phone is seen unlocked (a launch succeeds, devicectl or WDA reports it unlocked, or
+  `unlock_device` works) or `ios.unlock_failure_cooldown_mins` (60; 0 = no expiry) pass. After 3 failures without
+  an unlock the cooldown no longer applies. Repeated wrong passcodes would disable the phone (or erase it). The
+  attempt is recorded in `<lease.state_dir>/unlock/<udid>.json` (count, time and reason, never the PIN) *before*
+  the first digit is typed, so a restarted or killed server remembers it, and an unreadable record, or a failure
+  dated in the future (the clock moved back), blocks too. Delete that file to allow another attempt right away.
+  Only one passcode entry runs per device at a time, across server processes; a second one is refused rather
+  than interleaving keystrokes. Every failure and its reason is logged to the server log.
 - Without a PIN you get `device_locked`.
 
 **Simulators** are detected through `xcrun simctl list devices` and need no signing settings. With
@@ -316,7 +323,7 @@ Every failure is a `transport` error with a hint. Known causes get their own `co
 | `profile_expired` | The profile expired (7 days on a free account) | Rebuild with `allow_provisioning_updates = true`, or download a new profile, then delete the cache |
 | `developer_cert_not_trusted` | The iPhone does not trust your developer certificate yet | On the device: Settings > General > VPN & Device Management > your certificate > Trust |
 | `tunnel_missing` | iOS 17+ with `go_ios`, and the go-ios tunnel agent has no tunnel for the device | Install the tunnel agent as a service (checklist step 7 below). The server never runs `sudo`. |
-| `ui_automation_disabled` | iOS 17+ has not allowed UI automation: XCTest "Timed out while enabling automation mode", or iOS is still showing "Enable UI Automation" | One-time step on the phone: Settings > Developer > turn on **Enable UI Automation** (it asks for Touch ID, Face ID or the passcode), or confirm the sheet when it appears. Never treated as a lock, so no passcode is typed |
+| `ui_automation_disabled` | iOS 17+ has not allowed UI automation: XCTest "Timed out while enabling automation mode", or iOS is still showing "Enable UI Automation" | On the phone: Settings > Developer > check that **Enable UI Automation** is on (it asks for Touch ID, Face ID or the passcode), or confirm the sheet when it appears. The Developer menu only shows once Developer Mode is on (Settings > Privacy & Security > Developer Mode). iOS can ask again later (seen right after an unlock on iOS 27), so check the switch even if it was set before. Never treated as a lock, so no passcode is typed |
 | `device_locked` | The phone was locked when XCTest launched WDA (confirmed with devicectl where available), and it could not be unlocked automatically | Configure the PIN and the ESP32 keyboard (it then unlocks the phone itself), or unlock it and call `start_session` again |
 | `wda_not_configured` | A required setting or environment variable is missing | See the message |
 | `wda_build_failed` / `wda_install_failed` / `helper_start_failed` | Something else | The message includes the `error:` lines and the last output lines |
@@ -334,6 +341,8 @@ Do these once per Mac and phone. After that, `start_session` needs nobody.
    asks for Touch ID, Face ID or the passcode once. If it is off, the first launch shows an "Enable UI Automation"
    sheet that needs the same confirmation. Until it is confirmed, xcodebuild says "Unlock … to Continue" even on an
    unlocked phone, and the launch fails with `ui_automation_disabled`. The server never types the passcode for it.
+   The Developer menu appears once Developer Mode is on (step 2). iOS may ask for the confirmation again later (for
+   example after an update or restart), so on `ui_automation_disabled` check the switch again.
 4. **First `start_session`**: it builds, signs and installs WDA. If it fails with `developer_cert_not_trusted`,
    trust your certificate on the phone (Settings > General > VPN & Device Management > your developer app
    certificate > Trust) and call `start_session` again. The certificate stays trusted for later builds by the same
@@ -439,8 +448,8 @@ unlock_step_delay_ms = 500        # after typing, before checking the lock state
 unlock_settle_ms = 1500           # after the wake key and after bringing up the passcode entry
 unlock_key_delay_ms = 200         # between passcode keystrokes
 unlock_verify_timeout_secs = 5    # how long to wait for the phone to report unlocked
-unlock_failure_cooldown_mins = 60 # a failed automatic unlock blocks retries this long (0 = until unlocked)
-unlock_wake_key = "esc"           # wakes the screen: "esc", a lowercase letter or a digit
+unlock_failure_cooldown_mins = 60 # a failed unlock blocks retries this long (0 = until unlocked; at most 3 tries)
+unlock_wake_key = "esc"           # wakes the screen: "esc" or a lowercase letter
 unlock_prompt_key = "a"           # brings up the passcode entry (same rules; "" = none)
 wake = "key_space"               # or "wda_unlock"
 

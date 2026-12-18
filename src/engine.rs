@@ -466,6 +466,7 @@ impl Engine {
             prompt_key: self.cfg.ios.unlock_prompt_key.clone(),
             wake: self.cfg.ios.wake,
             wda,
+            guard: self.unlock_guard(udid),
         }
     }
 
@@ -1019,7 +1020,6 @@ impl Engine {
         Some(crate::transport::LaunchUnlock {
             unlocker: Arc::new(self.ios_unlocker(udid, None)),
             pin,
-            guard: self.unlock_guard(udid),
         })
     }
 
@@ -1451,11 +1451,9 @@ impl Engine {
                 .with_hint("Pass `pin`, or set [devices.\"<id>\"] pin in the config file."));
             }
         };
+        // On iOS the unlocker goes through the device's failed-attempt guard
+        // (`crate::unlock::guard`), shared with the automatic launch unlock.
         let outcome = u.unlock(&pin).await?;
-        if outcome.locked_after == Some(false) {
-            // Unlocked: automatic unlocks may type the passcode again.
-            self.unlock_guard(&device).reset();
-        }
         Ok(json!({"device": device, "outcome": outcome}))
     }
 }

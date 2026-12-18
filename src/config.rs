@@ -234,13 +234,16 @@ pub struct IosConfig {
     pub unlock_key_delay_ms: u64,
     /// How long to keep checking for the phone to report unlocked.
     pub unlock_verify_timeout_secs: u64,
-    /// After a failed automatic unlock, how long no server process types the
-    /// passcode on that device again (unless the phone is seen unlocked
-    /// first). 0 = until then. Kept in `<lease.state_dir>/unlock/`.
+    /// After a failed passcode entry (automatic or `unlock_device`), how long
+    /// no server process types the passcode on that device again (unless the
+    /// phone is seen unlocked first). 0 = until then. After
+    /// `crate::unlock::guard::MAX_TOTAL_FAILURES` failures without an unlock
+    /// the cooldown no longer applies. Kept in `<lease.state_dir>/unlock/`.
     pub unlock_failure_cooldown_mins: u64,
-    /// `bt-kbd key` that wakes the screen: "esc" (default), a lowercase
-    /// letter or a digit. Space, arrows, Tab, Return and backspace are
-    /// refused: they can open lock-screen apps such as Camera.
+    /// `bt-kbd key` that wakes the screen: "esc" (default) or a lowercase
+    /// letter. Space, arrows, Tab, Return and backspace are refused (they can
+    /// open lock-screen apps such as Camera), and so are digits (one would
+    /// become part of the passcode if the entry were already up).
     pub unlock_wake_key: String,
     /// `bt-kbd key` that brings up the passcode entry after waking (same
     /// rules; default "a", which a numeric passcode field ignores). "" = none.

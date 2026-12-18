@@ -10,7 +10,7 @@
 //!   (settle_delay)
 //! bt-kbd [--port P] key a                  bring up the passcode entry (ios.unlock_prompt_key)
 //!   (settle_delay)
-//! bt-kbd [--port P] key backspace          alphanumeric passcodes only: drop the prompt key
+//! bt-kbd [--port P] key backspace          alphanumeric passcodes only: once per letter key sent
 //! bt-kbd [--port P] --timeout T type -     once per character, stdin = that character,
 //!   (key_delay between characters)        so no keystroke is dropped
 //! bt-kbd [--port P] key enter              only when the passcode does not submit itself
@@ -25,7 +25,14 @@
 //! So the sequence sends no space, arrow, Tab, Return or backspace before
 //! the passcode entry is up: Escape wakes (it only dismisses), and a letter
 //! brings up the entry; a numeric passcode field ignores letters, so nothing
-//! has to be cleared. Only these keys are accepted for wake / prompt.
+//! has to be cleared. Only Escape and lowercase letters are accepted for
+//! wake / prompt: a digit would be entered as part of the passcode if the
+//! entry were already up, and a 4- or 6-digit field would then submit a
+//! wrong code.
+//!
+//! Every passcode entry goes through the device's [`UnlockGuard`]: one at a
+//! time per device (keystrokes of two unlocks would interleave), counted
+//! before the first digit, and refused after a recent failure.
 //!
 //! A 4- or 6-digit numeric passcode submits itself on the last digit, so no
 //! Return is pressed (once the phone is unlocked a Return would go to the
@@ -47,9 +54,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::json;
 
+use super::guard::{Attempt, UnlockGuard};
 use super::{Pin, PinUnlocker, UnlockOutcome};
 use crate::config::IosWake;
-use crate::error::{Result, ToolError, code, redact};
+use crate::error::{Result, ToolError, code};
 use crate::helper::HelperClient;
 use crate::runner::{Cmd, CommandRunner};
 
@@ -82,6 +90,8 @@ pub struct Esp32PinUnlocker {
     pub wake: IosWake,
     /// WebDriverAgent, for lock state. `None` if no session is running.
     pub wda: Option<HelperClient>,
+    /// The device's persisted failed-attempt guard.
+    pub guard: UnlockGuard,
 }
 
 /// Whether the passcode needs Return to submit: everything except 4- and
@@ -90,15 +100,12 @@ pub fn needs_return(pin: &Pin, alphanumeric: bool) -> bool {
     alphanumeric || !(pin.is_numeric() && matches!(pin.expose().len(), 4 | 6))
 }
 
-/// Keys allowed before the passcode entry is up: Escape, a letter or a
-/// digit. Space, arrows, Tab, Return and backspace can trigger lock-screen
-/// actions (space + backspace opened Camera on a real iPhone).
+/// Keys allowed before the passcode entry is up: Escape or a lowercase
+/// letter. Space, arrows, Tab, Return and backspace can trigger lock-screen
+/// actions (space + backspace opened Camera on a real iPhone), and a digit
+/// would become part of the passcode if the entry were already up.
 pub fn lock_screen_safe(key: &str) -> bool {
-    key == "esc"
-        || (key.len() == 1
-            && key
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
+    key == "esc" || (key.len() == 1 && key.chars().all(|c| c.is_ascii_lowercase()))
 }
 
 impl Esp32PinUnlocker {
@@ -112,12 +119,20 @@ impl Esp32PinUnlocker {
         Cmd::new(self.bt_kbd.clone(), all)
     }
 
+    /// Runs bt-kbd. With `secret` (what was typed), stderr that contains it
+    /// is withheld from the error: a single passcode character cannot be
+    /// redacted without mangling the rest.
     async fn bt_kbd(&self, cmd: Cmd, secret: Option<&str>) -> Result<String> {
         let out = self.runner.run(&cmd).await?;
         if out.success() {
             return Ok(out.stdout.trim().to_string());
         }
-        let stderr = redact(out.stderr.trim(), secret.unwrap_or(""));
+        let stderr = match secret {
+            Some(s) if !s.is_empty() && out.stderr.contains(s) => {
+                "(stderr withheld: it may contain part of the passcode)"
+            }
+            _ => out.stderr.trim(),
+        };
         let what = match out.status {
             1 => "the keyboard board reported an error",
             2 => "bad arguments or the serial port could not be opened",
@@ -148,11 +163,21 @@ impl Esp32PinUnlocker {
         })
     }
 
-    /// Keyboard part of an unlock: check the board; unless WDA already did,
-    /// wake the screen and bring up the passcode entry; clear any partial
-    /// entry; type the passcode one character at a time (each over stdin);
-    /// press Return if the passcode does not submit itself.
-    async fn type_passcode(&self, pin: &Pin, wake: bool) -> Result<()> {
+    /// Checks before anything is typed: the wake / prompt keys are safe and
+    /// the board is connected to the phone.
+    async fn preflight(&self) -> Result<()> {
+        for k in [&self.wake_key, &self.prompt_key] {
+            if !k.is_empty() && !lock_screen_safe(k) {
+                return Err(ToolError::invalid(format!(
+                    "ios.unlock_wake_key / unlock_prompt_key `{k}` is not safe on the lock screen"
+                ))
+                .with_hint("Use \"esc\" or a lowercase letter (space, arrows, Tab, Return and backspace can open lock-screen Camera; a digit can end up in the passcode)."));
+            }
+        }
+        if self.wake_key.is_empty() {
+            return Err(ToolError::invalid("ios.unlock_wake_key is empty")
+                .with_hint("Use \"esc\" (the default)."));
+        }
         let status = self.bt_kbd(self.cmd(&["status"]), None).await?;
         if status != "connected" {
             return Err(ToolError::transport(
@@ -161,16 +186,25 @@ impl Esp32PinUnlocker {
             )
             .with_hint("Pair the iPhone with the ESP32 keyboard in Settings > Bluetooth, and keep it in range."));
         }
+        Ok(())
+    }
 
+    /// Starts a guarded passcode entry (see [`UnlockGuard::begin`]).
+    fn begin(&self) -> Result<Attempt> {
+        self.guard.begin().map_err(|why| {
+            ToolError::app(code::UNLOCK_FAILED, why).with_hint(
+                "Nothing was typed. Unlock the phone yourself (or fix the PIN and delete the record named above), then try again.",
+            )
+        })
+    }
+
+    /// Keyboard part of an unlock, after [`Self::preflight`]: unless WDA
+    /// already did, wake the screen and bring up the passcode entry; clear
+    /// letters an alphanumeric field took; type the passcode one character
+    /// at a time (each over stdin); press Return if the passcode does not
+    /// submit itself.
+    async fn type_passcode(&self, pin: &Pin, wake: bool) -> Result<()> {
         if wake {
-            for k in [&self.wake_key, &self.prompt_key] {
-                if !k.is_empty() && !lock_screen_safe(k) {
-                    return Err(ToolError::invalid(format!(
-                        "ios.unlock_wake_key / unlock_prompt_key `{k}` is not safe on the lock screen"
-                    ))
-                    .with_hint("Use \"esc\", a lowercase letter or a digit (space, arrows, Tab, Return and backspace can open lock-screen Camera)."));
-                }
-            }
             self.key(&self.wake_key).await?;
             if !self.prompt_key.is_empty() {
                 Self::sleep(self.settle_delay).await;
@@ -178,10 +212,17 @@ impl Esp32PinUnlocker {
             }
         }
         Self::sleep(self.settle_delay).await;
-        // An alphanumeric passcode field takes the prompt key as a character.
-        if wake && self.alphanumeric && !self.prompt_key.is_empty() {
-            self.key("backspace").await?;
-            Self::sleep(self.key_delay).await;
+        // An alphanumeric passcode field may have taken the letter keys as
+        // characters (the wake key too, if the entry was already up).
+        if wake && self.alphanumeric {
+            let letters = [&self.wake_key, &self.prompt_key]
+                .iter()
+                .filter(|k| k.len() == 1)
+                .count();
+            for _ in 0..letters {
+                self.key("backspace").await?;
+                Self::sleep(self.key_delay).await;
+            }
         }
 
         let timeout = self.type_timeout_secs.max(1).to_string();
@@ -193,7 +234,7 @@ impl Esp32PinUnlocker {
                 .cmd(&["--timeout", &timeout, "type", "-"])
                 .stdin(ch.to_string())
                 .sensitive();
-            self.bt_kbd(cmd, Some(pin.expose()))
+            self.bt_kbd(cmd, Some(&ch.to_string()))
                 .await
                 .map_err(|mut e| {
                     e.message = format!(
@@ -218,8 +259,19 @@ impl Esp32PinUnlocker {
     /// screen has focus (iOS prints it for the "Enable UI Automation" sheet
     /// too), so the caller must first confirm the phone is locked with
     /// `devicectl` (`IosTransport::unlock_for_launch`), and check again after.
-    pub async fn unlock_reported_locked(&self, pin: &Pin) -> Result<()> {
-        self.type_passcode(pin, true).await
+    ///
+    /// Returns the guarded attempt; the caller reports the outcome on it once
+    /// it has checked the lock state. A typing error is recorded here.
+    pub async fn unlock_reported_locked(&self, pin: &Pin) -> Result<Attempt> {
+        self.preflight().await?;
+        let attempt = self.begin()?;
+        match self.type_passcode(pin, true).await {
+            Ok(()) => Ok(attempt),
+            Err(e) => {
+                attempt.failed(&e.message);
+                Err(e)
+            }
+        }
     }
 
     /// After an unlock that left the phone locked: Cmd+H, which leaves a
@@ -279,6 +331,8 @@ impl PinUnlocker for Esp32PinUnlocker {
             ));
         }
         if !self.is_locked().await? {
+            // Seen unlocked: typing may happen again.
+            self.guard.reset();
             return Ok(UnlockOutcome {
                 was_locked: false,
                 locked_after: Some(false),
@@ -286,17 +340,32 @@ impl PinUnlocker for Esp32PinUnlocker {
             });
         }
 
+        self.preflight().await?;
+        let attempt = self.begin()?;
         let woke_by_wda = match (self.wake, &self.wda) {
             (IosWake::WdaUnlock, Some(wda)) => wda.post("/wda/unlock", json!({})).await.is_ok(),
             _ => false,
         };
-        self.type_passcode(pin, !woke_by_wda).await?;
-
-        if self.locked_after().await? {
-            let note = self.back_to_lock_screen().await;
-            return Err(ToolError::app(code::UNLOCK_FAILED, format!("device is still locked after typing the passcode; {note}"))
-                .with_hint("The passcode may be wrong (set alphanumeric=true for alphanumeric passcodes), or the lock screen was not ready. Take a screenshot before retrying."));
+        if let Err(e) = self.type_passcode(pin, !woke_by_wda).await {
+            attempt.failed(&e.message);
+            return Err(e);
         }
+
+        let locked = match self.locked_after().await {
+            Ok(l) => l,
+            Err(e) => {
+                attempt.failed(&format!("lock state unknown after typing: {}", e.message));
+                return Err(e);
+            }
+        };
+        if locked {
+            let note = self.back_to_lock_screen().await;
+            let msg = format!("device is still locked after typing the passcode; {note}");
+            attempt.failed(&msg);
+            return Err(ToolError::app(code::UNLOCK_FAILED, msg)
+                .with_hint("The passcode may be wrong (set alphanumeric=true for alphanumeric passcodes), or the lock screen was not ready. Further attempts on this device are refused for ios.unlock_failure_cooldown_mins or until it is seen unlocked. Take a screenshot before retrying."));
+        }
+        attempt.succeeded();
         Ok(UnlockOutcome {
             was_locked: true,
             locked_after: Some(false),
@@ -338,6 +407,11 @@ mod tests {
             prompt_key: DEFAULT_PROMPT_KEY.into(),
             wake: IosWake::KeySpace,
             wda,
+            guard: UnlockGuard::new(
+                &crate::lease::tests::temp_dir(),
+                "00008030-0001",
+                Duration::ZERO,
+            ),
         }
     }
 
@@ -346,6 +420,7 @@ mod tests {
         let b = |rest: &str| format!("/usr/local/bin/bt-kbd {port}{rest}");
         let mut v = vec![b("status"), b("key esc"), b("key a")];
         if alphanumeric {
+            // One per letter key sent (only the prompt key "a" by default).
             v.push(b("key backspace"));
         }
         v.extend((0..pin_len).map(|_| b("--timeout 10 type -")));
@@ -493,8 +568,19 @@ mod tests {
 
     #[tokio::test]
     async fn unsafe_wake_or_prompt_keys_are_refused_before_typing() {
-        assert!(lock_screen_safe("esc") && lock_screen_safe("a") && lock_screen_safe("0"));
-        for bad in ["space", "backspace", "left", "enter", "tab", "f1", "A"] {
+        assert!(lock_screen_safe("esc") && lock_screen_safe("a"));
+        // A digit would be entered if the passcode entry were already up.
+        for bad in [
+            "space",
+            "backspace",
+            "left",
+            "enter",
+            "tab",
+            "f1",
+            "A",
+            "0",
+            "7",
+        ] {
             assert!(!lock_screen_safe(bad), "{bad}");
         }
         let r = board("connected");
@@ -505,7 +591,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.message.contains("not safe"), "{}", e.message);
-        assert_eq!(r.lines().len(), 1, "only status: {:?}", r.lines());
+        assert!(r.lines().is_empty(), "nothing sent: {:?}", r.lines());
+        assert!(u.guard.record().is_none(), "nothing typed, nothing counted");
     }
 
     #[test]
@@ -567,18 +654,69 @@ mod tests {
             Ok(if c.args.iter().any(|a| a == "status") {
                 Output::ok("connected")
             } else if c.args.iter().any(|a| a == "type") {
-                Output::fail(3, "timed out typing 2468")
+                // bt-kbd echoing the one character it failed to type.
+                Output::fail(3, format!("timed out typing {}", c.stdin.clone().unwrap()))
             } else {
                 Output::ok("")
             })
         });
         let wda = wda_locked_sequence(&[true]).await;
-        let e = unlocker(&r, Some(HelperClient::new(wda.uri())), false)
-            .unlock(&Pin::new("2468").unwrap())
-            .await
-            .unwrap_err();
+        let u = unlocker(&r, Some(HelperClient::new(wda.uri())), false);
+        let e = u.unlock(&Pin::new("2468").unwrap()).await.unwrap_err();
         assert!(e.is_transport());
-        assert!(!e.message.contains("2468"), "{}", e.message);
+        assert!(!e.message.contains("typing 2"), "{}", e.message);
+        assert!(e.message.contains("withheld"), "{}", e.message);
+        // The keyboard may have typed something: counted, reason without PIN.
+        let rec = u.guard.record().unwrap();
+        assert_eq!(rec.failures, 1);
+        assert!(!rec.reason.contains("typing 2"), "{}", rec.reason);
+    }
+
+    #[tokio::test]
+    async fn unlock_device_goes_through_the_guard() {
+        // A wrong passcode is counted...
+        let r = board("connected");
+        let wda = wda_locked_sequence(&[true, true]).await;
+        let u = unlocker(&r, Some(HelperClient::new(wda.uri())), false);
+        u.unlock(&Pin::new("0000").unwrap()).await.unwrap_err();
+        assert_eq!(u.guard.record().unwrap().failures, 1);
+
+        // ...so the next unlock_device types nothing, even with another PIN.
+        let r2 = board("connected");
+        let wda2 = wda_locked_sequence(&[true]).await;
+        let mut u2 = unlocker(&r2, Some(HelperClient::new(wda2.uri())), false);
+        u2.guard = u.guard.clone();
+        let e = u2.unlock(&Pin::new("1234").unwrap()).await.unwrap_err();
+        assert_eq!(e.code, code::UNLOCK_FAILED);
+        assert!(e.message.contains("already failed"), "{}", e.message);
+        assert!(typed(&r2).is_empty());
+        assert!(
+            !r2.lines().iter().any(|l| l.contains(" key ")),
+            "{:?}",
+            r2.lines()
+        );
+
+        // Seen unlocked: the record is cleared.
+        let wda3 = wda_locked_sequence(&[false]).await;
+        let mut u3 = unlocker(&r2, Some(HelperClient::new(wda3.uri())), false);
+        u3.guard = u.guard.clone();
+        u3.unlock(&Pin::new("1234").unwrap()).await.unwrap();
+        assert!(u.guard.record().is_none());
+    }
+
+    #[tokio::test]
+    async fn alphanumeric_clears_every_letter_key() {
+        let r = board("connected");
+        let wda = wda_locked_sequence(&[true, false]).await;
+        let mut u = unlocker(&r, Some(HelperClient::new(wda.uri())), true);
+        u.wake_key = "z".into();
+        u.unlock(&Pin::new("s3cret").unwrap()).await.unwrap();
+        let backspaces = r
+            .lines()
+            .iter()
+            .filter(|l| l.ends_with("key backspace"))
+            .count();
+        assert_eq!(backspaces, 2, "{:?}", r.lines());
     }
 
     #[tokio::test]
