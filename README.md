@@ -185,8 +185,21 @@ already work, and this project does not modify them.
 ```text
 bt-kbd [--port P] status                   # must be "connected"
 bt-kbd [--port P] key space                # wake (or WDA /wda/unlock if ios.wake = "wda_unlock")
-bt-kbd [--port P] --timeout T type -       # PIN on stdin (+ "\n" when alphanumeric = true)
+                                           #   wait ios.unlock_settle_ms (1500)
+bt-kbd [--port P] key space                # bring up the passcode entry (skipped with wda_unlock)
+                                           #   wait ios.unlock_settle_ms
+bt-kbd [--port P] key backspace            # PIN length + 2 times: clear a partial entry
+bt-kbd [--port P] --timeout T type -       # once per character, that character on stdin,
+                                           #   ios.unlock_key_delay_ms (200) apart
+bt-kbd [--port P] key enter                # only if the passcode does not submit itself
 ```
+
+A 4- or 6-digit numeric passcode submits itself on the last digit, so no Return is pressed (after the unlock it
+would go to the foreground app). Alphanumeric passcodes (`alphanumeric = true`) and numeric codes of other lengths
+get Return; set `alphanumeric = true` for a custom numeric code of 4 or 6 digits too. Typing one key at a time,
+after the lock screen has settled, keeps iOS from dropping the first digit while the screen wakes. After typing,
+the server waits `ios.unlock_step_delay_ms`, then checks the lock state for up to
+`ios.unlock_verify_timeout_secs` (5).
 
 The PIN goes over stdin, never in argv. Lock state is read from WDA `/wda/locked` before and after unlocking.
 So on iOS `unlock_device` needs a session (`start_session` works on a locked phone). Without one it refuses with
@@ -267,8 +280,12 @@ locked. Xcode also prints that line on an unlocked phone while iOS shows the one
   with devicectl that the phone is now unlocked, and launches WDA again.
 - No passcode is typed when the lock state is unknown (no devicectl, for example with `go_ios` on Linux), so the
   digits never end up in an app.
-- After one failed automatic attempt on a device, the server stops typing the passcode for that device until a
-  launch succeeds. Repeated wrong passcodes would disable the phone.
+- After one failed automatic attempt on a device, no server process types the passcode on that device again
+  until the phone is seen unlocked (a launch succeeds, devicectl reports it unlocked, or `unlock_device` works) or
+  `ios.unlock_failure_cooldown_mins` (60; 0 = no expiry) pass. Repeated wrong passcodes would disable the phone.
+  The failure is kept in `<lease.state_dir>/unlock/<udid>.json` (count, time and reason, never the PIN), so a
+  restarted server remembers it; delete that file to allow another attempt right away. Every failure and its
+  reason is logged to the server log.
 - Without a PIN you get `device_locked`.
 
 **Simulators** are detected through `xcrun simctl list devices` and need no signing settings. With
@@ -413,7 +430,11 @@ startup_timeout_secs = 60
 bt_kbd = "bt-kbd"
 # bt_kbd_port = "/dev/cu.usbserial-0001"
 bt_kbd_timeout_secs = 10
-unlock_step_delay_ms = 500
+unlock_step_delay_ms = 500        # after typing, before checking the lock state
+unlock_settle_ms = 1500           # after the wake key and after bringing up the passcode entry
+unlock_key_delay_ms = 200         # between passcode keystrokes
+unlock_verify_timeout_secs = 5    # how long to wait for the phone to report unlocked
+unlock_failure_cooldown_mins = 60 # a failed automatic unlock blocks retries this long (0 = until unlocked)
 wake = "key_space"               # or "wda_unlock"
 
 [ios.wda]

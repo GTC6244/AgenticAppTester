@@ -20,6 +20,7 @@ use crate::helper::HelperClient;
 use crate::runner::{Background, Cmd, CommandRunner};
 use crate::unlock::Pin;
 use crate::unlock::esp32::Esp32PinUnlocker;
+use crate::unlock::guard::UnlockGuard;
 use crate::wda::{Target, WdaProvisioner};
 
 use adb::{Adb, UIA2_SERVER_PKG};
@@ -192,19 +193,14 @@ pub struct IosTransport {
 }
 
 /// Automatic unlock while launching WDA: the ESP32 keyboard, the configured
-/// PIN, and the device's count of failed automatic attempts (kept by the
-/// engine across sessions).
+/// PIN, and the device's persisted failed-attempt guard (iOS disables the
+/// phone after a handful of wrong passcodes; see `crate::unlock::guard`). A
+/// successful launch, or a check that finds the phone unlocked, resets it.
 pub struct LaunchUnlock {
     pub unlocker: Arc<Esp32PinUnlocker>,
     pub pin: Pin,
-    pub failures: Arc<std::sync::atomic::AtomicU32>,
+    pub guard: UnlockGuard,
 }
-
-/// Failed automatic unlock attempts after which the server stops typing the
-/// passcode on its own (iOS disables the phone after a handful of wrong
-/// passcodes). A successful launch, or a check that finds the phone
-/// unlocked, resets it.
-pub const MAX_LAUNCH_UNLOCK_FAILURES: u32 = 1;
 
 impl IosTransport {
     fn template(&self, template: &[String], udid: &str, host_port: u16) -> Option<Cmd> {
@@ -269,7 +265,7 @@ impl IosTransport {
                 Ok(child) => {
                     // WDA runs, so the phone is unlocked now.
                     if let Some(u) = &self.locked_unlock {
-                        u.failures.store(0, std::sync::atomic::Ordering::SeqCst);
+                        u.guard.reset();
                     }
                     procs.helper = Some(child);
                     procs.wda_port = simulator.then_some(host_port);
@@ -326,12 +322,11 @@ impl IosTransport {
         target: &Target,
         u: &LaunchUnlock,
     ) -> std::result::Result<(), String> {
-        use std::sync::atomic::Ordering;
         let udid = &target.udid;
         match p.lock_state(target).await {
             Some(true) => {}
             Some(false) => {
-                u.failures.store(0, Ordering::SeqCst);
+                u.guard.reset();
                 return Err(
                     "devicectl reports the phone unlocked, so no passcode was typed".into(),
                 );
@@ -342,40 +337,45 @@ impl IosTransport {
                 );
             }
         }
-        let failed = u.failures.load(Ordering::SeqCst);
-        if failed >= MAX_LAUNCH_UNLOCK_FAILURES {
-            return Err(format!(
-                "{failed} automatic unlock attempt(s) already failed on this device; not typing the passcode \
-                 again to avoid a passcode lockout. Check the PIN, unlock the phone yourself, then call \
-                 start_session again"
-            ));
+        if let Err(why) = u.guard.check() {
+            tracing::warn!(udid, reason = %why, "automatic unlock skipped");
+            return Err(why);
         }
         tracing::info!(
             udid,
             "devicectl confirms the phone is locked; unlocking with the ESP32 keyboard"
         );
-        if let Err(e) = u.unlocker.unlock_reported_locked(&u.pin).await {
+        let fail = |why: String| {
             // The keyboard may have typed part of it: count it.
-            u.failures.fetch_add(1, Ordering::SeqCst);
-            return Err(format!("automatic unlock failed: {}", e.message));
+            tracing::warn!(udid, reason = %why, "automatic unlock failed");
+            u.guard.record_failure(&why);
+            Err(why)
+        };
+        if let Err(e) = u.unlocker.unlock_reported_locked(&u.pin).await {
+            return fail(format!("automatic unlock failed: {}", e.message));
         }
-        match p.lock_state(target).await {
-            Some(false) => {
-                u.failures.store(0, Ordering::SeqCst);
-                Ok(())
-            }
-            other => {
-                u.failures.fetch_add(1, Ordering::SeqCst);
-                Err(format!(
-                    "the phone is {} after typing the passcode (wrong PIN?); no further automatic attempts",
-                    if other == Some(true) {
-                        "still locked"
-                    } else {
-                        "in an unknown lock state"
-                    }
-                ))
-            }
+        // iOS takes a moment to dismiss the lock screen.
+        let deadline = tokio::time::Instant::now() + u.unlocker.verify_timeout;
+        let mut state = p.lock_state(target).await;
+        while state != Some(false) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(crate::unlock::esp32::VERIFY_POLL).await;
+            state = p.lock_state(target).await;
         }
+        if state == Some(false) {
+            tracing::info!(udid, "unlocked with the ESP32 keyboard");
+            u.guard.reset();
+            return Ok(());
+        }
+        fail(format!(
+            "the phone is {} {:?} after typing the passcode (wrong PIN, or a keystroke was lost); \
+             no further automatic attempts",
+            if state == Some(true) {
+                "still locked"
+            } else {
+                "in an unknown lock state"
+            },
+            u.unlocker.verify_timeout
+        ))
     }
 
     pub async fn teardown(&self, stop_helper: bool, procs: &mut HelperProcesses) {
@@ -808,13 +808,26 @@ mod tests {
             .mount(&server)
             .await;
         let (l1, p1) = (locked.clone(), pin_ok.clone());
+        // The passcode field: digits typed so far (6-digit code, submits
+        // itself on the sixth).
+        let field = Arc::new(std::sync::Mutex::new(String::new()));
         let runner = FakeRunner::new(move |c| {
             if c.program == "bt-kbd" {
+                let mut f = field.lock().unwrap();
                 if c.args.iter().any(|a| a == "type") {
-                    assert_eq!(c.stdin.as_deref(), Some("123456"));
-                    if p1.load(Ordering::SeqCst) {
-                        l1.store(false, Ordering::SeqCst);
+                    let ch = c.stdin.clone().unwrap();
+                    assert_eq!(ch.len(), 1, "one character per keystroke");
+                    f.push_str(&ch);
+                    if f.len() == 6 {
+                        if p1.load(Ordering::SeqCst) && *f == "123456" {
+                            l1.store(false, Ordering::SeqCst);
+                        }
+                        f.clear();
                     }
+                } else if c.args.last().map(String::as_str) == Some("backspace") {
+                    f.pop();
+                } else if c.args.last().map(String::as_str) == Some("space") {
+                    // Ignored by a numeric passcode field.
                 }
                 return Ok(Output::ok("connected\n"));
             }
@@ -865,15 +878,20 @@ mod tests {
             type_timeout_secs: 10,
             alphanumeric: false,
             step_delay: Duration::ZERO,
+            settle_delay: Duration::ZERO,
+            key_delay: Duration::ZERO,
+            verify_timeout: Duration::ZERO,
             wake: crate::config::IosWake::KeySpace,
             wda: None,
         });
-        let failures = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let state_dir = crate::lease::tests::temp_dir();
+        // A fresh guard each time, as a new session (or server process) builds.
+        let guard = || UnlockGuard::new(&state_dir, "00008030-0001", Duration::ZERO);
         let with_pin = || {
             Some(LaunchUnlock {
                 unlocker: unlocker.clone(),
                 pin: Pin::new("123456").unwrap(),
-                failures: failures.clone(),
+                guard: guard(),
             })
         };
         let mut t = IosTransport {
@@ -891,6 +909,7 @@ mod tests {
                 .iter()
                 .filter(|l| l.starts_with("bt-kbd") && l.contains("type"))
                 .count()
+                / 6
         };
         async fn setup(t: &IosTransport, port: u16) -> Result<HelperClient> {
             t.setup("00008030-0001", port, true, &mut HelperProcesses::default())
@@ -921,6 +940,9 @@ mod tests {
         assert_eq!(e.code, code::DEVICE_LOCKED);
         assert!(e.message.contains("still locked"), "{}", e.message);
         assert_eq!(typed(), 1);
+        assert_eq!(guard().record().unwrap().failures, 1);
+        // The failure is persisted: a new session / process does not retry.
+        t.locked_unlock = with_pin();
         let e = setup(&t, port).await.unwrap_err();
         assert!(
             e.message.contains("not typing the passcode again"),
@@ -933,7 +955,7 @@ mod tests {
         // time the phone is locked the right PIN unlocks it.
         locked.store(false, Ordering::SeqCst);
         setup(&t, port).await.unwrap();
-        assert_eq!(failures.load(Ordering::SeqCst), 0);
+        assert!(guard().record().is_none());
         up.store(false, Ordering::SeqCst);
         locked.store(true, Ordering::SeqCst);
         pin_ok.store(true, Ordering::SeqCst);
@@ -948,13 +970,9 @@ mod tests {
             .into_iter()
             .filter(|l| l.starts_with("bt-kbd"))
             .collect();
-        assert_eq!(
-            &kbd[kbd.len() - 3..],
-            [
-                "bt-kbd status",
-                "bt-kbd key space",
-                "bt-kbd --timeout 10 type -"
-            ]
-        );
+        let mut want = vec!["bt-kbd status", "bt-kbd key space", "bt-kbd key space"];
+        want.extend(["bt-kbd key backspace"; 8]);
+        want.extend(["bt-kbd --timeout 10 type -"; 6]);
+        assert_eq!(&kbd[kbd.len() - want.len()..], want);
     }
 }

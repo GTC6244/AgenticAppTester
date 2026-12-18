@@ -60,8 +60,6 @@ pub struct Engine {
     /// Device leases held by this process (one per session, kept across a
     /// session replacement).
     device_leases: Mutex<HashMap<String, DeviceLease>>,
-    /// Failed automatic unlock attempts while launching WDA, per device.
-    launch_unlock_failures: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicU32>>>,
     /// MCP client name/version, recorded in leases.
     client: Mutex<Option<String>>,
     android_ports: PortAllocator,
@@ -123,7 +121,6 @@ impl Engine {
             ),
             leases,
             device_leases: Mutex::new(HashMap::new()),
-            launch_unlock_failures: Mutex::new(HashMap::new()),
             client: Mutex::new(None),
             wda: crate::wda::from_config(&cfg.ios, runner.clone()),
             cfg,
@@ -461,6 +458,10 @@ impl Engine {
             type_timeout_secs: self.cfg.ios.bt_kbd_timeout_secs,
             alphanumeric: dev.alphanumeric,
             step_delay: self.unlock_delay(self.cfg.ios.unlock_step_delay_ms),
+            settle_delay: self.unlock_delay(self.cfg.ios.unlock_settle_ms),
+            key_delay: self.unlock_delay(self.cfg.ios.unlock_key_delay_ms),
+            verify_timeout: self
+                .unlock_delay(self.cfg.ios.unlock_verify_timeout_secs.saturating_mul(1000)),
             wake: self.cfg.ios.wake,
             wda,
         }
@@ -1013,18 +1014,20 @@ impl Engine {
     /// the phone locked while launching WDA (no PIN configured = none).
     fn ios_launch_unlock(&self, udid: &str) -> Option<crate::transport::LaunchUnlock> {
         let pin = Pin::new(self.cfg.device(udid).pin?).ok()?;
-        let failures = self
-            .launch_unlock_failures
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(udid.to_string())
-            .or_default()
-            .clone();
         Some(crate::transport::LaunchUnlock {
             unlocker: Arc::new(self.ios_unlocker(udid, None)),
             pin,
-            failures,
+            guard: self.unlock_guard(udid),
         })
+    }
+
+    /// The persisted failed-unlock guard of a device (`crate::unlock::guard`).
+    fn unlock_guard(&self, udid: &str) -> crate::unlock::guard::UnlockGuard {
+        crate::unlock::guard::UnlockGuard::new(
+            self.leases.reg.root(),
+            udid,
+            Duration::from_secs(self.cfg.ios.unlock_failure_cooldown_mins.saturating_mul(60)),
+        )
     }
 
     pub async fn end_session(&self, device: Option<&str>, stop_helper: bool) -> Result<Value> {
@@ -1447,6 +1450,10 @@ impl Engine {
             }
         };
         let outcome = u.unlock(&pin).await?;
+        if outcome.locked_after == Some(false) {
+            // Unlocked: automatic unlocks may type the passcode again.
+            self.unlock_guard(&device).reset();
+        }
         Ok(json!({"device": device, "outcome": outcome}))
     }
 }

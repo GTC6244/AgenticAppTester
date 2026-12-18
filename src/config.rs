@@ -224,7 +224,19 @@ pub struct IosConfig {
     pub bt_kbd_port: Option<String>,
     /// `--timeout` passed to `bt-kbd type`.
     pub bt_kbd_timeout_secs: u64,
+    /// Pause after typing the passcode, before the lock state is checked.
     pub unlock_step_delay_ms: u64,
+    /// Pause after waking the screen and after bringing up the passcode
+    /// entry, so the first digit is not lost to the animation.
+    pub unlock_settle_ms: u64,
+    /// Pause between passcode keystrokes.
+    pub unlock_key_delay_ms: u64,
+    /// How long to keep checking for the phone to report unlocked.
+    pub unlock_verify_timeout_secs: u64,
+    /// After a failed automatic unlock, how long no server process types the
+    /// passcode on that device again (unless the phone is seen unlocked
+    /// first). 0 = until then. Kept in `<lease.state_dir>/unlock/`.
+    pub unlock_failure_cooldown_mins: u64,
     pub wake: IosWake,
     /// Automatic WebDriverAgent build / signing / launch (`[ios.wda]`).
     pub wda: WdaConfig,
@@ -245,6 +257,10 @@ impl Default for IosConfig {
             bt_kbd_port: None,
             bt_kbd_timeout_secs: 10,
             unlock_step_delay_ms: 500,
+            unlock_settle_ms: 1500,
+            unlock_key_delay_ms: 200,
+            unlock_verify_timeout_secs: 5,
+            unlock_failure_cooldown_mins: 60,
             wake: IosWake::KeySpace,
             wda: WdaConfig::default(),
         }

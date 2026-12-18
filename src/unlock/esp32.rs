@@ -5,12 +5,27 @@
 //! Invocations (the PIN goes over stdin via `type -`, never in argv):
 //!
 //! ```text
-//! bt-kbd [--port P] status              -> "connected" | "advertising"
-//! bt-kbd [--port P] key space           (wake)
-//! bt-kbd [--port P] --timeout T type -  (stdin: PIN, plus "\n" if alphanumeric)
+//! bt-kbd [--port P] status                 -> "connected" | "advertising"
+//! bt-kbd [--port P] key space              wake the screen
+//!   (settle_delay)
+//! bt-kbd [--port P] key space              bring up the passcode entry
+//!   (settle_delay)
+//! bt-kbd [--port P] key backspace          x (PIN length + 2): clear a partial entry
+//! bt-kbd [--port P] --timeout T type -     once per character, stdin = that character,
+//!   (key_delay between characters)        so no keystroke is dropped
+//! bt-kbd [--port P] key enter              only when the passcode does not submit itself
 //! ```
 //!
-//! Lock state and locking go through WebDriverAgent (`/wda/locked`, `/wda/lock`).
+//! A 4- or 6-digit numeric passcode submits itself on the last digit, so no
+//! Return is pressed (once the phone is unlocked a Return would go to the
+//! foreground app). Alphanumeric passcodes (`alphanumeric = true`) and
+//! numeric codes of any other length need Return.
+//!
+//! With `ios.wake = "wda_unlock"` WebDriverAgent's `/wda/unlock` wakes the
+//! screen and brings up the passcode entry instead of the two space keys.
+//!
+//! Lock state and locking go through WebDriverAgent (`/wda/locked`,
+//! `/wda/lock`); before WDA runs, the caller checks with devicectl.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,16 +39,35 @@ use crate::error::{Result, ToolError, code, redact};
 use crate::helper::HelperClient;
 use crate::runner::{Cmd, CommandRunner};
 
+/// Backspaces sent beyond the PIN length when clearing a partial entry.
+const EXTRA_BACKSPACES: usize = 2;
+/// Pause between lock-state checks while verifying an unlock.
+pub const VERIFY_POLL: Duration = Duration::from_millis(500);
+
 pub struct Esp32PinUnlocker {
     pub runner: Arc<dyn CommandRunner>,
     pub bt_kbd: String,
     pub serial_port: Option<String>,
     pub type_timeout_secs: u64,
     pub alphanumeric: bool,
+    /// Pause after typing, before the lock state is checked.
     pub step_delay: Duration,
+    /// Pause after waking the screen / bringing up the passcode entry, so
+    /// the first digit is not swallowed by an animation.
+    pub settle_delay: Duration,
+    /// Pause between keystrokes.
+    pub key_delay: Duration,
+    /// How long to keep checking the lock state after typing.
+    pub verify_timeout: Duration,
     pub wake: IosWake,
     /// WebDriverAgent, for lock state. `None` if no session is running.
     pub wda: Option<HelperClient>,
+}
+
+/// Whether the passcode needs Return to submit: everything except 4- and
+/// 6-digit numeric codes, which iOS submits on the last digit.
+pub fn needs_return(pin: &Pin, alphanumeric: bool) -> bool {
+    alphanumeric || !(pin.is_numeric() && matches!(pin.expose().len(), 4 | 6))
 }
 
 impl Esp32PinUnlocker {
@@ -66,9 +100,13 @@ impl Esp32PinUnlocker {
         .with_hint("Check the ESP32 is plugged in, the serial port is right (ios.bt_kbd_port / per-device bt_kbd_port), and `bt-kbd status` says connected."))
     }
 
-    async fn pause(&self) {
-        if !self.step_delay.is_zero() {
-            tokio::time::sleep(self.step_delay).await;
+    async fn key(&self, name: &str) -> Result<()> {
+        self.bt_kbd(self.cmd(&["key", name]), None).await.map(drop)
+    }
+
+    async fn sleep(d: Duration) {
+        if !d.is_zero() {
+            tokio::time::sleep(d).await;
         }
     }
 
@@ -79,8 +117,10 @@ impl Esp32PinUnlocker {
         })
     }
 
-    /// Keyboard part of an unlock: check the board, optionally wake the
-    /// screen with a key press, then type the passcode (over stdin).
+    /// Keyboard part of an unlock: check the board; unless WDA already did,
+    /// wake the screen and bring up the passcode entry; clear any partial
+    /// entry; type the passcode one character at a time (each over stdin);
+    /// press Return if the passcode does not submit itself.
     async fn type_passcode(&self, pin: &Pin, wake: bool) -> Result<()> {
         let status = self.bt_kbd(self.cmd(&["status"]), None).await?;
         if status != "connected" {
@@ -92,21 +132,43 @@ impl Esp32PinUnlocker {
         }
 
         if wake {
-            self.bt_kbd(self.cmd(&["key", "space"]), None).await?;
+            self.key("space").await?;
+            Self::sleep(self.settle_delay).await;
+            self.key("space").await?;
         }
-        self.pause().await;
+        Self::sleep(self.settle_delay).await;
+
+        for _ in 0..pin.expose().len() + EXTRA_BACKSPACES {
+            self.key("backspace").await?;
+            Self::sleep(self.key_delay).await;
+        }
 
         let timeout = self.type_timeout_secs.max(1).to_string();
-        let mut input = pin.expose().to_string();
-        if self.alphanumeric {
-            input.push('\n');
+        for (i, ch) in pin.expose().chars().enumerate() {
+            if i > 0 {
+                Self::sleep(self.key_delay).await;
+            }
+            let cmd = self
+                .cmd(&["--timeout", &timeout, "type", "-"])
+                .stdin(ch.to_string())
+                .sensitive();
+            self.bt_kbd(cmd, Some(pin.expose()))
+                .await
+                .map_err(|mut e| {
+                    e.message = format!(
+                        "typing passcode character {} of {} failed: {}",
+                        i + 1,
+                        pin.expose().len(),
+                        e.message
+                    );
+                    e
+                })?;
         }
-        let cmd = self
-            .cmd(&["--timeout", &timeout, "type", "-"])
-            .stdin(input)
-            .sensitive();
-        self.bt_kbd(cmd, Some(pin.expose())).await?;
-        self.pause().await;
+        if needs_return(pin, self.alphanumeric) {
+            Self::sleep(self.key_delay).await;
+            self.key("enter").await?;
+        }
+        Self::sleep(self.step_delay).await;
         Ok(())
     }
 
@@ -117,6 +179,19 @@ impl Esp32PinUnlocker {
     /// `devicectl` (`IosTransport::unlock_for_launch`), and check again after.
     pub async fn unlock_reported_locked(&self, pin: &Pin) -> Result<()> {
         self.type_passcode(pin, true).await
+    }
+
+    /// Polls `/wda/locked` until it reports unlocked or `verify_timeout`
+    /// passes. Returns the last state.
+    async fn locked_after(&self) -> Result<bool> {
+        let deadline = tokio::time::Instant::now() + self.verify_timeout;
+        loop {
+            let locked = self.is_locked().await?;
+            if !locked || tokio::time::Instant::now() >= deadline {
+                return Ok(locked);
+            }
+            Self::sleep(VERIFY_POLL).await;
+        }
     }
 }
 
@@ -163,7 +238,7 @@ impl PinUnlocker for Esp32PinUnlocker {
         };
         self.type_passcode(pin, !woke_by_wda).await?;
 
-        if self.is_locked().await? {
+        if self.locked_after().await? {
             return Err(ToolError::app(code::UNLOCK_FAILED, "device is still locked after typing the passcode")
                 .with_hint("The passcode may be wrong (set alphanumeric=true for alphanumeric passcodes), or the lock screen was not ready. Take a screenshot before retrying."));
         }
@@ -201,9 +276,34 @@ mod tests {
             type_timeout_secs: 10,
             alphanumeric,
             step_delay: Duration::ZERO,
+            settle_delay: Duration::ZERO,
+            key_delay: Duration::ZERO,
+            verify_timeout: Duration::ZERO,
             wake: IosWake::KeySpace,
             wda,
         }
+    }
+
+    /// The keyboard commands of one unlock, with `P` for the port prefix.
+    fn keyboard(port: &str, pin_len: usize, enter: bool) -> Vec<String> {
+        let b = |rest: &str| format!("/usr/local/bin/bt-kbd {port}{rest}");
+        let mut v = vec![b("status"), b("key space"), b("key space")];
+        v.extend((0..pin_len + 2).map(|_| b("key backspace")));
+        v.extend((0..pin_len).map(|_| b("--timeout 10 type -")));
+        if enter {
+            v.push(b("key enter"));
+        }
+        v
+    }
+
+    /// What was typed over stdin, in order.
+    fn typed(r: &FakeRunner) -> Vec<String> {
+        r.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.stdin.clone())
+            .collect()
     }
 
     async fn wda_locked_sequence(states: &[bool]) -> MockServer {
@@ -232,15 +332,15 @@ mod tests {
         assert!(out.was_locked);
         assert_eq!(
             r.lines(),
-            [
-                "/usr/local/bin/bt-kbd --port /dev/cu.usbserial-0001 status",
-                "/usr/local/bin/bt-kbd --port /dev/cu.usbserial-0001 key space",
-                "/usr/local/bin/bt-kbd --port /dev/cu.usbserial-0001 --timeout 10 type -",
-            ]
+            keyboard("--port /dev/cu.usbserial-0001 ", 6, false)
         );
+        assert_eq!(typed(&r), ["1", "2", "3", "4", "5", "6"]);
         let runs = r.runs.lock().unwrap();
-        assert_eq!(runs[2].stdin.as_deref(), Some("123456"));
-        assert!(runs[2].sensitive);
+        assert!(
+            runs.iter()
+                .filter(|c| c.stdin.is_some())
+                .all(|c| c.sensitive)
+        );
         // PIN never appears in argv.
         assert!(
             runs.iter()
@@ -256,15 +356,88 @@ mod tests {
         u.serial_port = None;
         let out = u.unlock(&Pin::new("s3cret").unwrap()).await.unwrap();
         assert_eq!(out.locked_after, Some(false));
-        assert_eq!(
-            r.lines(),
-            [
-                "/usr/local/bin/bt-kbd status",
-                "/usr/local/bin/bt-kbd key space",
-                "/usr/local/bin/bt-kbd --timeout 10 type -",
-            ]
-        );
-        assert_eq!(r.runs.lock().unwrap()[2].stdin.as_deref(), Some("s3cret\n"));
+        assert_eq!(r.lines(), keyboard("", 6, true));
+        assert_eq!(typed(&r).concat(), "s3cret");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wakes_settles_clears_then_types_each_digit_with_a_pause() {
+        let start = tokio::time::Instant::now();
+        let log = Arc::new(std::sync::Mutex::new(Vec::<(u128, String)>::new()));
+        let l = log.clone();
+        let r = FakeRunner::new(move |c| {
+            let what = match c.stdin.as_deref() {
+                Some(_) => "type".to_string(),
+                None => c.args[c.args.len() - 1].clone(),
+            };
+            l.lock().unwrap().push((start.elapsed().as_millis(), what));
+            Ok(if c.args.iter().any(|a| a == "status") {
+                Output::ok("connected")
+            } else {
+                Output::ok("")
+            })
+        });
+        let mut u = unlocker(&r, None, false);
+        u.settle_delay = Duration::from_millis(1500);
+        u.key_delay = Duration::from_millis(200);
+        u.step_delay = Duration::from_millis(300);
+        u.unlock_reported_locked(&Pin::new("123456").unwrap())
+            .await
+            .unwrap();
+        // Typing is done after the last step delay.
+        assert_eq!(start.elapsed().as_millis(), 5600 + 300);
+
+        let mut want: Vec<(u128, String)> = vec![
+            (0, "status".into()),
+            (0, "space".into()),    // wake
+            (1500, "space".into()), // passcode entry
+        ];
+        // 8 backspaces from 3000 ms, 200 ms apart.
+        want.extend((0..8).map(|i| (3000 + 200 * i, "backspace".into())));
+        // Then one keystroke per digit, 200 ms apart; no Return for 6 digits.
+        want.extend((0..6).map(|i| (4600 + 200 * i, "type".into())));
+        assert_eq!(*log.lock().unwrap(), want);
+        assert_eq!(typed(&r), ["1", "2", "3", "4", "5", "6"]);
+    }
+
+    #[test]
+    fn only_self_submitting_passcodes_skip_return() {
+        let p = |s: &str| Pin::new(s).unwrap();
+        assert!(!needs_return(&p("1234"), false));
+        assert!(!needs_return(&p("123456"), false));
+        assert!(needs_return(&p("12345"), false), "custom numeric code");
+        assert!(needs_return(&p("12345678"), false));
+        assert!(needs_return(&p("abcd"), false));
+        assert!(needs_return(&p("123456"), true), "alphanumeric = true");
+    }
+
+    #[tokio::test]
+    async fn wda_wake_skips_the_space_keys() {
+        let r = board("connected");
+        let wda = wda_locked_sequence(&[true, false]).await;
+        Mock::given(method("POST"))
+            .and(path("/wda/unlock"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": null})))
+            .expect(1)
+            .mount(&wda)
+            .await;
+        let mut u = unlocker(&r, Some(HelperClient::new(wda.uri())), false);
+        u.wake = IosWake::WdaUnlock;
+        u.unlock(&Pin::new("1234").unwrap()).await.unwrap();
+        let mut want = keyboard("--port /dev/cu.usbserial-0001 ", 4, false);
+        want.retain(|l| !l.ends_with("key space"));
+        assert_eq!(r.lines(), want);
+    }
+
+    #[tokio::test]
+    async fn verification_polls_until_the_phone_reports_unlocked() {
+        let r = board("connected");
+        // Locked before, then still locked for two checks while iOS animates.
+        let wda = wda_locked_sequence(&[true, true, true, false]).await;
+        let mut u = unlocker(&r, Some(HelperClient::new(wda.uri())), false);
+        u.verify_timeout = Duration::from_secs(5);
+        let out = u.unlock(&Pin::new("1234").unwrap()).await.unwrap();
+        assert_eq!(out.locked_after, Some(false));
     }
 
     #[tokio::test]
