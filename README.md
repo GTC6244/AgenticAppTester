@@ -158,7 +158,7 @@ v16.15.3). The source is downloaded once into the cache and checked against a pi
 ```toml
 [ios.wda]
 provisioner = "auto"                  # default: "xcodebuild" on macOS unless wda_launch_command is set; or "none" / "go_ios"
-team_id = "A1B2C3D4E5"                # your team ID: the OU of the certificate (see below)
+team_id = "A1B2C3D4E5"                # the team ID: the certificate's OU, not the ID in its name (see "Team ID" below)
 bundle_id = "com.yourname.WebDriverAgentRunner"   # unique to you; the runner app is <bundle_id>.xctrunner
 allow_provisioning_updates = false    # true: xcodebuild may create profiles and register the device
 # code_sign_identity = "Apple Development"
@@ -285,10 +285,14 @@ Do these once per Mac and phone. After that, `start_session` needs nobody.
   and a free team can only create a few App IDs per week. With `allow_provisioning_updates = true`, the server
   re-signs WDA before its profile runs out (`renew_profile_days`), so the weekly expiry needs no action. Without
   it, install a fresh profile by hand each week.
-- **Team ID.** Use the team's ID: the `OU` of your certificate, shown by
-  `security find-certificate -c "Apple Development" -p | openssl x509 -noout -subject`. The ID in parentheses in
-  the certificate's name ("Apple Development: Jane Doe (X1Y2Z3)") is your personal ID, which is not the same as
-  the team ID when you belong to an organisation's team.
+- **Team ID.** `team_id` is the 10-character ID of the team that signs WDA. It is the `OU` (organizational
+  unit) of your Apple Development certificate, which you can see with
+  `security find-certificate -c "Apple Development" -p | openssl x509 -noout -subject`. It also appears in
+  Xcode > Settings > Accounts (select the team), and on the Membership page of the Apple Developer portal.
+  **Don't use the ID in parentheses in the certificate's name.** That ID is your personal identifier, and it is
+  never the team ID, Personal Teams included. For example, the identity `Apple Development: Jane Doe (YP466PFWAG)`
+  signs for team `J8FC28CDT9`, so you set `team_id = "J8FC28CDT9"`. With the wrong ID, the build fails with
+  `signing_identity_missing` ("No Account for Team").
 - **Bundle ID.** It must be unique to you (`com.facebook.WebDriverAgentRunner` belongs to someone else), for
   example `com.<yourname>.WebDriverAgentRunner`. The installed runner app is `<bundle_id>.xctrunner`. A
   wildcard profile covers it, or Xcode creates an explicit App ID with `allow_provisioning_updates`.

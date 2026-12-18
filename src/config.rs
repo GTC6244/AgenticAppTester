@@ -246,7 +246,10 @@ pub struct WdaConfig {
     /// `~/Library/Caches/agentic-app-tester/wda` (macOS) or
     /// `~/.cache/agentic-app-tester/wda`.
     pub cache_dir: Option<PathBuf>,
-    /// Apple team ID (the certificate's OU), e.g. "A1B2C3D4E5".
+    /// Apple team ID, e.g. "A1B2C3D4E5": the `OU` of the Apple Development
+    /// certificate (also in Xcode > Settings > Accounts). Not the ID in
+    /// parentheses in the certificate's name ("Apple Development: Jane Doe
+    /// (YP466PFWAG)"), which is a personal ID.
     pub team_id: Option<String>,
     /// Unique `PRODUCT_BUNDLE_IDENTIFIER`; the runner app is `<id>.xctrunner`.
     pub bundle_id: Option<String>,

@@ -79,7 +79,8 @@ impl Signing {
         let team = get(&cfg.team_id).ok_or_else(|| {
             not_configured(
                 "ios.wda.team_id is not set",
-                "Set ios.wda.team_id to your Apple team ID (the OU of your Apple Development certificate).",
+                "Set ios.wda.team_id to your Apple team ID: the OU of your Apple Development certificate (also in Xcode > \
+                 Settings > Accounts), not the ID in parentheses in the certificate's name.",
             )
         })?;
         let bundle = get(&cfg.bundle_id).ok_or_else(|| {
