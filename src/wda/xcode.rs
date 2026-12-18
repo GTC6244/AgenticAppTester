@@ -136,7 +136,13 @@ impl<'a> Xcode<'a> {
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .and_then(|v| v["version"].as_str().map(|s| format!("v{s}")))
                 .unwrap_or_else(|| "custom".into());
-            return Ok((dir.clone(), version));
+            // Two checkouts can carry the same (or no) version: key the
+            // build on the checkout's path too.
+            let path = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            return Ok((
+                dir.clone(),
+                format!("{version}-{}", short_hash(&path_str(&path))),
+            ));
         }
         let version = self.cfg.version.clone();
         let root = self.cfg.cache().join("src");
@@ -252,7 +258,12 @@ impl<'a> Xcode<'a> {
         let xcode = self.version().await?;
         let (src, wda_version) = self.source().await?;
         let key = match &signing {
-            Some(s) => format!("{wda_version}_{}_{}_{xcode}", s.team, s.bundle),
+            Some(s) => format!(
+                "{wda_version}_{}_{}_{}_{xcode}",
+                s.team,
+                s.bundle,
+                short_hash(&self.cfg.code_sign_identity)
+            ),
             None => format!("{wda_version}_unsigned-sim_{xcode}"),
         };
         let derived = self
@@ -426,6 +437,14 @@ fn iso_utc(secs: u64) -> String {
     )
 }
 
+/// 8 hex digits of FNV-1a: a stable, path-safe cache key part.
+fn short_hash(s: &str) -> String {
+    let h = s.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    format!("{h:08x}")
+}
+
 fn find_xctestrun(derived: &Path) -> Option<PathBuf> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(derived.join("Build").join("Products"))
         .ok()?
@@ -522,7 +541,7 @@ pub(crate) mod tests {
             "DEVELOPMENT_TEAM=TEAM123456",
             "CODE_SIGN_IDENTITY=Apple Development",
             "PRODUCT_BUNDLE_IDENTIFIER=com.example.WebDriverAgentRunner",
-            "v16.15.3_TEAM123456_com.example.WebDriverAgentRunner_Xcode-26.3-17C529/00008030-0001",
+            "/00008030-0001",
         ] {
             assert!(b[0].contains(want), "{want} not in {}", b[0]);
         }
@@ -547,6 +566,59 @@ pub(crate) mod tests {
         let p = XcodebuildProvisioner::new(c, Arc::new(runner.clone()));
         p.prepare(&device()).await.unwrap();
         assert_eq!(builds(&runner).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_cache_key_covers_checkout_and_identity() {
+        let runner = fake_xcode(None);
+        let c = cfg();
+        let key_dirs = |r: &FakeRunner| -> Vec<String> {
+            builds(r)
+                .iter()
+                .map(|b| {
+                    let d = b.split(" -derivedDataPath ").nth(1).unwrap();
+                    d.split(' ').next().unwrap().to_string()
+                })
+                .collect()
+        };
+        XcodebuildProvisioner::new(c.clone(), Arc::new(runner.clone()))
+            .prepare(&device())
+            .await
+            .unwrap();
+        // Same version, different checkout: its own build.
+        let other = WdaConfig {
+            project_dir: Some(wda_checkout()),
+            ..c.clone()
+        };
+        XcodebuildProvisioner::new(other, Arc::new(runner.clone()))
+            .prepare(&device())
+            .await
+            .unwrap();
+        // Different signing identity: its own build.
+        let ident = WdaConfig {
+            code_sign_identity: "Apple Distribution".into(),
+            ..c.clone()
+        };
+        XcodebuildProvisioner::new(ident, Arc::new(runner.clone()))
+            .prepare(&device())
+            .await
+            .unwrap();
+        // Unchanged: reused.
+        XcodebuildProvisioner::new(c, Arc::new(runner.clone()))
+            .prepare(&device())
+            .await
+            .unwrap();
+        let dirs = key_dirs(&runner);
+        assert_eq!(dirs.len(), 3, "{dirs:?}");
+        assert!(dirs.iter().all(|d| d.contains("v16.15.3-")
+            && d.contains("_TEAM123456_com.example.WebDriverAgentRunner_")
+            && d.ends_with("_Xcode-26.3-17C529/00008030-0001")));
+        assert_ne!(dirs[0], dirs[1]);
+        assert_ne!(dirs[0], dirs[2]);
+        assert_eq!(
+            short_hash("Apple Development"),
+            short_hash("Apple Development")
+        );
     }
 
     #[tokio::test]
