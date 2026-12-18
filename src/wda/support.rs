@@ -131,11 +131,13 @@ pub fn supports(sdk: &str, device_os: &str) -> Option<bool> {
 }
 
 /// `list_devices` fields for each of `udids`: `os_version` (from devicectl)
-/// and `xcode_supported` (whether the selected Xcode's iOS SDK covers it);
-/// `null` when unknown.
+/// and `xcode_supported` (whether the iOS SDK of `xcodebuild` covers it);
+/// `null` when unknown. `xcodebuild` is `None` when Xcode does not launch
+/// WebDriverAgent (go-ios or no provisioner): `xcode_supported` is then
+/// always `null`, and `-showsdks` is not run.
 pub async fn list_fields(
     runner: &dyn CommandRunner,
-    xcodebuild: &str,
+    xcodebuild: Option<&str>,
     udids: &[String],
 ) -> Vec<Value> {
     let devices = if udids.is_empty() {
@@ -143,10 +145,11 @@ pub async fn list_fields(
     } else {
         devicectl_devices(runner).await
     };
-    let sdk = if udids.iter().any(|u| os_version_of(&devices, u).is_some()) {
-        ios_sdk_version(runner, xcodebuild).await
-    } else {
-        None
+    let sdk = match xcodebuild {
+        Some(x) if udids.iter().any(|u| os_version_of(&devices, u).is_some()) => {
+            ios_sdk_version(runner, x).await
+        }
+        _ => None,
     };
     udids
         .iter()
@@ -274,7 +277,7 @@ pub(crate) mod tests {
             "0000aaaa1111bbbb2222cccc3333dddd4444eeee".into(),
             "unknown".into(),
         ];
-        let f = list_fields(&runner, "xcodebuild", &udids).await;
+        let f = list_fields(&runner, Some("xcodebuild"), &udids).await;
         assert_eq!(
             f,
             [
@@ -283,9 +286,24 @@ pub(crate) mod tests {
                 serde_json::json!({"os_version": null, "xcode_supported": null}),
             ]
         );
+        // Xcode does not launch WDA (go-ios, none): versions only, and
+        // xcodebuild never runs.
+        let before = runner.lines().len();
+        let f = list_fields(&runner, None, &udids).await;
+        assert_eq!(f[0]["os_version"], "27.2.1");
+        assert!(f.iter().all(|f| f["xcode_supported"].is_null()));
+        assert!(
+            runner.lines()[before..]
+                .iter()
+                .all(|l| !l.contains("-showsdks"))
+        );
         // No devices: nothing runs.
         let quiet = FakeRunner::default();
-        assert!(list_fields(&quiet, "xcodebuild", &[]).await.is_empty());
+        assert!(
+            list_fields(&quiet, Some("xcodebuild"), &[])
+                .await
+                .is_empty()
+        );
         assert!(quiet.lines().is_empty());
     }
 }

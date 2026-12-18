@@ -499,7 +499,7 @@ one connected device) exists.
 
 | Tool | Purpose |
 |---|---|
-| `list_devices` | Lists Android devices from adb (with the installed vs pinned UiA2 helper version) and iOS UDIDs (with `os_version` and `xcode_supported`: whether the selected Xcode can run WDA on that iOS; `null` when unknown), each with its `lease` (`available`, `leased_by_me`, or `leased_by_other` with pid, session, client and age), plus this server's sessions. Cleans up stale leases first. |
+| `list_devices` | Lists Android devices from adb (with the installed vs pinned UiA2 helper version) and iOS UDIDs (with `os_version` and `xcode_supported`: whether the selected Xcode can run WDA on that iOS; `null` when unknown or when the provisioner is not `xcodebuild`), each with its `lease` (`available`, `leased_by_me`, or `leased_by_other` with pid, session, client and age), plus this server's sessions. Cleans up stale leases first. |
 | `start_session` | `device?`, `platform?`, `model?`, `app_id?`, `port?`, `launch_helper?`. Leases the device, allocates a port, forwards, ensures the helper is up, creates a session, and optionally launches the app. Without `device`, takes the first connected device matching `platform`/`model` that no other agent holds. Reports `flutter: {available, mode, capabilities}`. |
 | `end_session` | `stop_helper?` (default false). Deletes the session, removes its forward and releases the device lease. |
 | `release_device` | `udid`, `force?`. Frees a lease: your own (ends your session), a crashed server's (cleans it up), or, with `force=true`, a live but stuck server's (terminates that server process). |

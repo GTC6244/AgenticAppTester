@@ -222,7 +222,8 @@ impl AppTesterServer {
                        Android devices also report the UiA2 helper: installed vs pinned version and \
                        up_to_date (start_session installs the pinned one when needed). iOS devices \
                        report os_version and xcode_supported (false: the Mac's Xcode is too old for that \
-                       iOS and start_session fails with xcode_too_old). \
+                       iOS and start_session fails with xcode_too_old; null when unknown or when WDA is not \
+                       launched by xcodebuild). \
                        Also cleans up leases left by crashed servers."
     )]
     async fn list_devices(&self) -> ToolResult {
