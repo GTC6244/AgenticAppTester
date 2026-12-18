@@ -94,7 +94,7 @@ Building and signing WDA is manual and out of scope for this tool.
    ```toml
    forward_command = ["ios", "forward", "{host_port}", "{device_port}", "--udid={udid}"]           # go-ios
    forward_command = ["pymobiledevice3", "usbmux", "forward", "--serial", "{udid}", "{host_port}", "{device_port}"]
-   forward_command = []   # simulator: WDA already listens on the host
+   forward_command = []   # simulator: WDA already listens on the host (host port defaults to wda_device_port)
    ```
 
 ### iOS PIN entry: ESP32 Bluetooth keyboard

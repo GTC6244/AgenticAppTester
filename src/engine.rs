@@ -279,6 +279,16 @@ impl Engine {
                     (host_port, driver, Arc::new(self.android_unlocker(&device)))
                 }
                 Platform::Ios => {
+                    // No forwarder (simulator / WDA already on the host): WDA
+                    // can only be reached on its own port, which is busy by
+                    // definition, so don't let the allocator probe past it.
+                    let preferred = preferred.or_else(|| {
+                        self.cfg
+                            .ios
+                            .forward_command
+                            .is_empty()
+                            .then_some(self.cfg.ios.wda_device_port)
+                    });
                     let host_port = self.ios_ports.allocate(&device, preferred)?;
                     let t = self.ios_transport();
                     let client = match t.setup(&device, host_port, launch_helper, &mut procs).await
@@ -789,6 +799,71 @@ mod tests {
         );
         assert_eq!(e.android_ports.get("emu-1"), Some(pb));
         assert_eq!(e.session(None).unwrap().host_port, pb);
+    }
+
+    #[tokio::test]
+    async fn ios_simulator_without_forwarder_uses_the_wda_port() {
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let mut cfg = Config::default();
+        cfg.ios.forward_command = Vec::new();
+        cfg.ios.wda_device_port = server.address().port();
+        let runner = FakeRunner::default();
+        // The probe reports every port busy, as WDA's own port is.
+        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| false));
+        e.poll = Duration::from_millis(5);
+        e.forward_grace = Duration::from_millis(50);
+        let v = e
+            .start_session(Some("SIM-1".into()), Some(Platform::Ios), None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(v["host_port"], server.address().port());
+        assert!(runner.spawn_lines().is_empty(), "no forwarder");
+        e.end_session(None, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ios_session_lifecycle_forwarder_and_unlock() {
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        Mock::given(method("GET"))
+            .and(path("/wda/locked"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": false})))
+            .mount(&server)
+            .await;
+        let port = server.address().port();
+        let runner = FakeRunner::default();
+        let mut e = engine(runner.clone());
+        e.forward_grace = Duration::from_millis(50);
+        let v = e
+            .start_session(Some("UDID-1".into()), None, None, Some(port), true)
+            .await
+            .unwrap();
+        assert_eq!(v["platform"], "ios");
+        assert_eq!(
+            runner.spawn_lines(),
+            [format!("iproxy {port}:8100 -u UDID-1")]
+        );
+
+        // The session's unlocker checks the lock state through WDA and,
+        // since the phone is unlocked, never touches the keyboard.
+        let u = e.unlock_device(None, Some("1234".into())).await.unwrap();
+        assert_eq!(u["outcome"]["mechanism"], "esp32-bt-keyboard");
+        assert_eq!(u["outcome"]["was_locked"], false);
+        assert_eq!(e.is_locked(None).await.unwrap()["locked"], false);
+        assert!(runner.lines().iter().all(|l| !l.contains("bt-kbd")));
+
+        e.end_session(None, false).await.unwrap();
+        assert_eq!(runner.killed.lock().unwrap().len(), 1, "forwarder killed");
+        assert_eq!(e.ios_ports.get("UDID-1"), None);
+
+        // Without a session, iOS unlock refuses rather than typing blind.
+        let err = e
+            .unlock_device(Some("UDID-1"), Some("1234".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code::NO_SESSION);
+        assert!(runner.lines().iter().all(|l| !l.contains("bt-kbd")));
     }
 
     #[tokio::test]
