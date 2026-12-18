@@ -2,6 +2,8 @@
 //!
 //! One session per device (adb serial / iOS UDID). Each session owns its host
 //! port, helper client, driver and unlocker, so devices never share state.
+//! Devices and host ports are also leased across server processes (see
+//! [`crate::lease`]), so concurrent agents never share a device or port.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -14,6 +16,7 @@ use crate::driver::android::AndroidUiA2Driver;
 use crate::driver::ios::IosWdaDriver;
 use crate::driver::{DeviceDriver, Locator, Platform, Target};
 use crate::error::{Result, ToolError, code};
+use crate::lease::{DeviceLease, Leases};
 use crate::runner::{Cmd, CommandRunner};
 use crate::transport::adb::Adb;
 use crate::transport::ports::{PortAllocator, PortProbe, os_probe};
@@ -35,6 +38,12 @@ pub struct Engine {
     cfg: Config,
     runner: Arc<dyn CommandRunner>,
     adb: Adb,
+    leases: Arc<Leases>,
+    /// Device leases held by this process (one per session, kept across a
+    /// session replacement).
+    device_leases: Mutex<HashMap<String, DeviceLease>>,
+    /// MCP client name/version, recorded in leases.
+    client: Mutex<Option<String>>,
     android_ports: PortAllocator,
     ios_ports: PortAllocator,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -55,10 +64,24 @@ impl Engine {
     }
 
     pub fn with_probe(cfg: Config, runner: Arc<dyn CommandRunner>, probe: PortProbe) -> Self {
+        let leases = Arc::new(Leases::new(
+            cfg.lease.dir(),
+            runner.clone(),
+            cfg.android.adb.clone(),
+            Duration::from_secs(cfg.lease.timeout_secs),
+        ));
         Self {
             adb: Adb::new(runner.clone(), cfg.android.adb.clone()),
-            android_ports: PortAllocator::new(cfg.android.port_range, probe.clone()),
-            ios_ports: PortAllocator::new(cfg.ios.port_range, probe),
+            android_ports: PortAllocator::new(
+                cfg.android.port_range,
+                probe.clone(),
+                Platform::Android,
+                leases.clone(),
+            ),
+            ios_ports: PortAllocator::new(cfg.ios.port_range, probe, Platform::Ios, leases.clone()),
+            leases,
+            device_leases: Mutex::new(HashMap::new()),
+            client: Mutex::new(None),
             cfg,
             runner,
             sessions: Mutex::new(HashMap::new()),
@@ -72,6 +95,33 @@ impl Engine {
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Session>>> {
         self.sessions.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn device_leases(&self) -> std::sync::MutexGuard<'_, HashMap<String, DeviceLease>> {
+        self.device_leases.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn holds(&self, device: &str) -> bool {
+        self.device_leases().contains_key(device)
+    }
+
+    /// Records the MCP client (name and version) in future device leases.
+    pub fn set_client(&self, client: Option<String>) {
+        *self.client.lock().unwrap_or_else(|p| p.into_inner()) = client;
+    }
+
+    /// Cleans up leases left behind by dead server processes (their forwards,
+    /// forwarders and helper launchers). Returns what was reaped.
+    pub async fn reap_stale(&self) -> Vec<String> {
+        self.leases.sweep().await
+    }
+
+    async fn lease_status(&self, device: &str) -> Value {
+        if self.holds(device) {
+            json!({"state": "leased_by_me"})
+        } else {
+            self.leases.status(device).await
+        }
     }
 
     fn take_procs(&self, device: &str) -> HelperProcesses {
@@ -102,16 +152,29 @@ impl Engine {
     }
 
     pub async fn list_devices(&self) -> Result<Value> {
+        let reaped = self.reap_stale().await;
         let android = match self.adb.devices().await {
-            Ok(d) => json!(
-                d.iter()
-                    .map(|d| json!({"id": d.serial, "state": d.state, "model": d.model}))
-                    .collect::<Vec<_>>()
-            ),
+            Ok(d) => {
+                let mut out = Vec::new();
+                for d in d {
+                    let lease = self.lease_status(&d.serial).await;
+                    out.push(
+                        json!({"id": d.serial, "state": d.state, "model": d.model, "lease": lease}),
+                    );
+                }
+                json!(out)
+            }
             Err(e) => json!({"error": e}),
         };
         let ios = match self.ios_udids().await {
-            Ok(u) => json!(u.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()),
+            Ok(u) => {
+                let mut out = Vec::new();
+                for id in u {
+                    let lease = self.lease_status(&id).await;
+                    out.push(json!({"id": id, "lease": lease}));
+                }
+                json!(out)
+            }
             Err(e) => json!({"error": e}),
         };
         let sessions: Vec<Value> = self
@@ -119,7 +182,122 @@ impl Engine {
             .values()
             .map(|s| json!({"device": s.device, "platform": s.platform, "host_port": s.host_port}))
             .collect();
-        Ok(json!({"android": android, "ios": ios, "sessions": sessions}))
+        let mut v = json!({"android": android, "ios": ios, "sessions": sessions});
+        if !reaped.is_empty() {
+            v["reaped_stale_leases"] = json!(reaped);
+        }
+        Ok(v)
+    }
+
+    /// Connected devices matching the optional platform / model filter
+    /// (model: case-insensitive substring of the adb model; iOS devices have
+    /// no model here, so a model filter selects Android only).
+    async fn candidates(
+        &self,
+        platform: Option<Platform>,
+        model: Option<&str>,
+    ) -> Vec<(String, Platform)> {
+        let norm = |s: &str| s.to_ascii_lowercase().replace(' ', "_");
+        let mut all = Vec::new();
+        if platform != Some(Platform::Ios)
+            && let Ok(devices) = self.adb.devices().await
+        {
+            all.extend(
+                devices
+                    .into_iter()
+                    .filter(|d| d.state == "device")
+                    .filter(|d| {
+                        model.is_none_or(|m| {
+                            d.model
+                                .as_deref()
+                                .is_some_and(|dm| norm(dm).contains(&norm(m)))
+                        })
+                    })
+                    .map(|d| (d.serial, Platform::Android)),
+            );
+        }
+        if platform != Some(Platform::Android) && model.is_none() {
+            all.extend(
+                self.ios_udids()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|u| (u, Platform::Ios)),
+            );
+        }
+        all
+    }
+
+    /// Takes this process's lease on `device` (a no-op if already held).
+    async fn lease(&self, device: &str, platform: Platform, wait: bool) -> Result<()> {
+        if self.holds(device) {
+            return Ok(());
+        }
+        let client = self
+            .client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let l = self
+            .leases
+            .acquire_device(device, platform, client, wait)
+            .await?;
+        self.device_leases().insert(device.to_string(), l);
+        Ok(())
+    }
+
+    fn release_lease(&self, device: &str) {
+        self.device_leases().remove(device);
+    }
+
+    /// Picks the device for a new session and leases it. With no `device`,
+    /// the first connected device matching `platform` / `model` that no
+    /// other process holds is used.
+    async fn lease_new(
+        &self,
+        device: Option<String>,
+        platform: Option<Platform>,
+        model: Option<String>,
+    ) -> Result<(String, Platform)> {
+        if device.is_some() {
+            let (d, p) = self.resolve_new(device, platform).await?;
+            self.lease(&d, p, true).await?;
+            return Ok((d, p));
+        }
+        let all = self.candidates(platform, model.as_deref()).await;
+        if let [(d, p)] = all.as_slice() {
+            self.lease(d, *p, true).await?;
+            return Ok((d.clone(), *p));
+        }
+        if all.is_empty() {
+            return Err(ToolError::transport(
+                code::COMMAND_FAILED,
+                match &model {
+                    Some(m) => format!("no connected device matches model {m:?}"),
+                    None => "no connected device found".into(),
+                },
+            )
+            .with_hint("Check `adb devices` / `idevice_id -l`, or pass device explicitly."));
+        }
+        let mut busy = Vec::new();
+        for (d, p) in &all {
+            if self.holds(d) {
+                busy.push(format!("{d} has a session in this server"));
+                continue;
+            }
+            match self.lease(d, *p, false).await {
+                Ok(()) => return Ok((d.clone(), *p)),
+                Err(e) if e.code == code::DEVICE_BUSY => busy.push(e.message),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ToolError::app(
+            code::DEVICE_BUSY,
+            format!("every matching device is in use: {}", busy.join("; ")),
+        )
+        .with_hint(
+            "Pass `device` to pick one (end_session first if it is yours), wait and retry, or connect another device.",
+        ))
     }
 
     async fn android_serials(&self) -> Vec<String> {
@@ -239,15 +417,35 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_session(
         &self,
         device: Option<String>,
         platform: Option<Platform>,
+        model: Option<String>,
         app_id: Option<String>,
         port: Option<u16>,
         launch_helper: bool,
     ) -> Result<Value> {
-        let (device, platform) = self.resolve_new(device, platform).await?;
+        let (device, platform) = self.lease_new(device, platform, model).await?;
+        let r = self
+            .start_leased(device.clone(), platform, app_id, port, launch_helper)
+            .await;
+        if r.is_err() {
+            // No session is left on the device (a replaced one is gone too).
+            self.release_lease(&device);
+        }
+        r
+    }
+
+    async fn start_leased(
+        &self,
+        device: String,
+        platform: Platform,
+        app_id: Option<String>,
+        port: Option<u16>,
+        launch_helper: bool,
+    ) -> Result<Value> {
         // Replace any existing session for this device: its helper session,
         // forward and port go (the helper process is kept).
         let old = self.sessions().remove(&device);
@@ -259,7 +457,7 @@ impl Engine {
         let (host_port, driver, unlocker): (u16, Arc<dyn DeviceDriver>, Arc<dyn PinUnlocker>) =
             match platform {
                 Platform::Android => {
-                    let host_port = self.android_ports.allocate(&device, preferred)?;
+                    let host_port = self.android_ports.allocate(&device, preferred).await?;
                     let t = self.android_transport();
                     let client = match t.setup(&device, host_port, launch_helper, &mut procs).await
                     {
@@ -289,7 +487,7 @@ impl Engine {
                             .is_empty()
                             .then_some(self.cfg.ios.wda_device_port)
                     });
-                    let host_port = self.ios_ports.allocate(&device, preferred)?;
+                    let host_port = self.ios_ports.allocate(&device, preferred).await?;
                     let t = self.ios_transport();
                     let client = match t.setup(&device, host_port, launch_helper, &mut procs).await
                     {
@@ -300,10 +498,13 @@ impl Engine {
                             return Err(e);
                         }
                     };
+                    let forwarder = self.leases.identify(procs.forwarder_pid()).await;
+                    self.ios_ports.set_forwarder(&device, forwarder);
                     let unlocker = Arc::new(self.ios_unlocker(&device, Some(client.clone())));
                     (host_port, Arc::new(IosWdaDriver::new(client)), unlocker)
                 }
             };
+        let helper = self.leases.identify(procs.helper_pid()).await;
         self.put_procs(&device, procs);
         let session = Arc::new(Session {
             device: device.clone(),
@@ -322,6 +523,15 @@ impl Engine {
             }
         };
         self.sessions().insert(device.clone(), session);
+        if let Some(l) = self.device_leases().get_mut(&device)
+            && let Err(e) = l.update(|r| {
+                r.session_id = Some(session_id.clone());
+                r.host_port = Some(host_port);
+                r.helper = helper;
+            })
+        {
+            tracing::warn!(error = %e, "updating device lease record failed");
+        }
         Ok(json!({
             "device": device,
             "platform": platform,
@@ -352,11 +562,30 @@ impl Engine {
         let s = self.session(device)?;
         self.sessions().remove(&s.device);
         let ended = self.close(&s, stop_helper).await;
+        self.release_lease(&s.device);
         Ok(json!({
             "device": s.device,
             "helper_stopped": stop_helper,
             "session_delete": match ended { Ok(()) => json!("ok"), Err(e) => json!(e) },
         }))
+    }
+
+    /// Frees a device lease. This server's own lease ends its session (like
+    /// `end_session`); another live process's lease needs `force`, which
+    /// terminates that server process. Stale leases are always cleaned up.
+    pub async fn release_device(&self, device: &str, force: bool) -> Result<Value> {
+        if self.holds(device) {
+            let ended = if self.sessions().contains_key(device) {
+                Some(self.end_session(Some(device), false).await?)
+            } else {
+                self.release_lease(device);
+                None
+            };
+            return Ok(
+                json!({"device": device, "released": true, "was": "leased_by_me", "ended_session": ended}),
+            );
+        }
+        self.leases.force_release(device, force).await
     }
 
     /// Deletes the helper session, tears down the forward and releases the
@@ -589,8 +818,14 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    fn test_cfg() -> Config {
+        let mut cfg = Config::default();
+        cfg.lease.state_dir = Some(crate::lease::tests::temp_dir());
+        cfg
+    }
+
     fn engine(runner: FakeRunner) -> Engine {
-        let mut e = Engine::with_probe(Config::default(), Arc::new(runner), Arc::new(|_| true));
+        let mut e = Engine::with_probe(test_cfg(), Arc::new(runner), Arc::new(|_| true));
         e.poll = Duration::from_millis(5);
         e.forward_grace = Duration::from_millis(5);
         e.tree_retry_delay = Duration::ZERO;
@@ -641,7 +876,7 @@ mod tests {
         let e = engine(runner.clone());
 
         let v = e
-            .start_session(None, None, None, Some(port), true)
+            .start_session(None, None, None, None, Some(port), true)
             .await
             .unwrap();
         assert_eq!(v["device"], "emu-1");
@@ -695,7 +930,7 @@ mod tests {
     #[tokio::test]
     async fn unlock_without_session_uses_adb_and_config_pin() {
         let runner = android_runner();
-        let mut cfg = Config::default();
+        let mut cfg = test_cfg();
         cfg.devices.insert(
             "emu-1".into(),
             crate::config::DeviceConfig {
@@ -737,7 +972,7 @@ mod tests {
         let runner = android_runner();
         let e = engine(runner.clone());
         let err = e
-            .start_session(Some("emu-1".into()), None, None, Some(port), true)
+            .start_session(Some("emu-1".into()), None, None, None, Some(port), true)
             .await
             .unwrap_err();
         assert_eq!(err.code, code::SESSION_NOT_CREATED);
@@ -766,7 +1001,14 @@ mod tests {
         });
         let e = engine(runner.clone());
         let err = e
-            .start_session(None, None, Some("com.missing".into()), Some(port), true)
+            .start_session(
+                None,
+                None,
+                None,
+                Some("com.missing".into()),
+                Some(port),
+                true,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.code, code::APP_ERROR);
@@ -786,10 +1028,10 @@ mod tests {
         let (pa, pb) = (a.address().port(), b.address().port());
         let runner = android_runner();
         let e = engine(runner.clone());
-        e.start_session(None, None, None, Some(pa), true)
+        e.start_session(None, None, None, None, Some(pa), true)
             .await
             .unwrap();
-        e.start_session(None, None, None, Some(pb), true)
+        e.start_session(None, None, None, None, Some(pb), true)
             .await
             .unwrap();
         assert!(
@@ -805,7 +1047,7 @@ mod tests {
     async fn ios_simulator_without_forwarder_uses_the_wda_port() {
         let server = helper().await;
         expect(&server, "DELETE", "/session/S", None, json!(null)).await;
-        let mut cfg = Config::default();
+        let mut cfg = test_cfg();
         cfg.ios.forward_command = Vec::new();
         cfg.ios.wda_device_port = server.address().port();
         let runner = FakeRunner::default();
@@ -814,7 +1056,14 @@ mod tests {
         e.poll = Duration::from_millis(5);
         e.forward_grace = Duration::from_millis(50);
         let v = e
-            .start_session(Some("SIM-1".into()), Some(Platform::Ios), None, None, true)
+            .start_session(
+                Some("SIM-1".into()),
+                Some(Platform::Ios),
+                None,
+                None,
+                None,
+                true,
+            )
             .await
             .unwrap();
         assert_eq!(v["host_port"], server.address().port());
@@ -836,7 +1085,7 @@ mod tests {
         let mut e = engine(runner.clone());
         e.forward_grace = Duration::from_millis(50);
         let v = e
-            .start_session(Some("UDID-1".into()), None, None, Some(port), true)
+            .start_session(Some("UDID-1".into()), None, None, None, Some(port), true)
             .await
             .unwrap();
         assert_eq!(v["platform"], "ios");
@@ -875,10 +1124,100 @@ mod tests {
             .port();
         let e = engine(android_runner());
         let err = e
-            .start_session(Some("emu-1".into()), None, None, Some(port), false)
+            .start_session(Some("emu-1".into()), None, None, None, Some(port), false)
             .await
             .unwrap_err();
         assert!(err.is_transport());
         assert_eq!(e.android_ports.get("emu-1"), None);
+    }
+
+    fn two_device_runner() -> FakeRunner {
+        FakeRunner::new(|c| {
+            Ok(if c.args.first().map(String::as_str) == Some("devices") {
+                Output::ok(
+                    "List of devices attached\nemu-1\tdevice model:Pixel_7\nemu-2\tdevice model:Galaxy_S23\n",
+                )
+            } else {
+                Output::ok("")
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn two_servers_never_share_a_device() {
+        let (a_srv, b_srv) = (helper().await, helper().await);
+        expect(&a_srv, "DELETE", "/session/S", None, json!(null)).await;
+        expect(&b_srv, "DELETE", "/session/S", None, json!(null)).await;
+        let (pa, pb) = (a_srv.address().port(), b_srv.address().port());
+        let cfg = test_cfg();
+        let runner = two_device_runner();
+        // Two engines on one state dir behave like two server processes
+        // (flock locks are per open file).
+        let mk = || {
+            let mut e =
+                Engine::with_probe(cfg.clone(), Arc::new(runner.clone()), Arc::new(|_| true));
+            e.poll = Duration::from_millis(5);
+            e
+        };
+        let (a, b) = (mk(), mk());
+        a.set_client(Some("agent-a 1.0".into()));
+        a.start_session(Some("emu-1".into()), None, None, None, Some(pa), true)
+            .await
+            .unwrap();
+
+        let err = b
+            .start_session(Some("emu-1".into()), None, None, None, Some(pb), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code::DEVICE_BUSY);
+        assert!(err.message.contains("session S"), "{}", err.message);
+        assert!(err.message.contains("agent-a 1.0"), "{}", err.message);
+        // The busy attempt left no forward behind.
+        assert!(
+            !runner
+                .lines()
+                .contains(&format!("adb -s emu-1 forward tcp:{pb} tcp:6790"))
+        );
+
+        // Same port, other device: the port lease is taken too.
+        let err = b
+            .start_session(Some("emu-2".into()), None, None, None, Some(pa), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code::PORT_UNAVAILABLE);
+
+        // A model filter that only matches the busy device.
+        let err = b
+            .start_session(None, None, Some("pixel".into()), None, Some(pb), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code::DEVICE_BUSY);
+
+        // No device given: the first free one is leased.
+        let v = b
+            .start_session(None, Some(Platform::Android), None, None, Some(pb), true)
+            .await
+            .unwrap();
+        assert_eq!(v["device"], "emu-2");
+
+        let l = b.list_devices().await.unwrap();
+        assert_eq!(l["android"][0]["lease"]["state"], "leased_by_other");
+        assert_eq!(l["android"][0]["lease"]["session_id"], "S");
+        assert_eq!(l["android"][1]["lease"]["state"], "leased_by_me");
+
+        a.end_session(Some("emu-1"), false).await.unwrap();
+        let l = b.list_devices().await.unwrap();
+        assert_eq!(l["android"][0]["lease"]["state"], "available");
+
+        // release_device on our own lease ends the session.
+        let r = b.release_device("emu-2", false).await.unwrap();
+        assert_eq!(r["was"], "leased_by_me");
+        assert!(b.session(Some("emu-2")).is_err());
+        assert!(
+            runner
+                .lines()
+                .contains(&format!("adb -s emu-2 forward --remove tcp:{pb}"))
+        );
+        assert!(!runner.lines().iter().any(|l| l.contains("--remove-all")));
     }
 }

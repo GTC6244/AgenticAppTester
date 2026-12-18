@@ -99,6 +99,10 @@ pub trait Background: Send + Sync {
     fn description(&self) -> String;
     /// Stops the process (best effort).
     fn kill(&mut self);
+    /// OS process id, if known (recorded in leases for crash cleanup).
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 #[async_trait]
@@ -224,6 +228,10 @@ impl Background for SystemChild {
     fn kill(&mut self) {
         let _ = self.child.start_kill();
     }
+
+    fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
 }
 
 #[cfg(test)]
@@ -291,8 +299,11 @@ pub mod fake {
 
     struct FakeChild {
         desc: String,
+        pid: u32,
         killed: Arc<Mutex<Vec<String>>>,
     }
+
+    static NEXT_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60_000);
 
     impl Background for FakeChild {
         fn description(&self) -> String {
@@ -300,6 +311,9 @@ pub mod fake {
         }
         fn kill(&mut self) {
             self.killed.lock().unwrap().push(self.desc.clone());
+        }
+        fn pid(&self) -> Option<u32> {
+            Some(self.pid)
         }
     }
 
@@ -314,6 +328,7 @@ pub mod fake {
             self.spawns.lock().unwrap().push(cmd.clone());
             Ok(Box::new(FakeChild {
                 desc: cmd.display(),
+                pid: NEXT_PID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 killed: self.killed.clone(),
             }))
         }

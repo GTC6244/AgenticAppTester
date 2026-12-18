@@ -27,12 +27,13 @@ agent ──MCP/stdio──▶ agentic-app-tester
 | Module | Path | Role |
 |---|---|---|
 | `runner` | `src/runner.rs` | `CommandRunner` trait (real: `tokio::process`; fake in tests). Commands carrying a PIN are marked sensitive and redacted. |
-| `transport` | `src/transport/` | adb wrapper, `PortAllocator` (Android 8200–8299, iOS 8100–8199), forward setup/teardown, launching the helper when `/status` does not answer. |
+| `transport` | `src/transport/` | adb wrapper, `PortAllocator` (Android 8200–8299, iOS 8100–8199; every port is leased across processes), forward setup/teardown, launching the helper when `/status` does not answer. |
+| `lease` | `src/lease.rs` | Cross-process device and host-port leases (advisory file locks), holder records, stale-lease cleanup. |
 | `helper` | `src/helper.rs` | HTTP client against a base URL; returns `value` and classifies errors. |
 | `driver` | `src/driver/` | `DeviceDriver` trait and the route mapping for UiA2 and WDA. |
 | `uitree` | `src/uitree.rs` | Parses UiA2/WDA XML into a compact outline; local filtering. |
 | `unlock` | `src/unlock/` | `PinUnlocker` trait; adb key-event sequence and ESP32 keyboard. |
-| `engine` | `src/engine.rs` | One session per device: port, helper client, driver, unlocker. |
+| `engine` | `src/engine.rs` | One session per device: device lease, port, helper client, driver, unlocker. |
 | `mcp` | `src/mcp.rs` | rmcp tool router; shapes results and errors. |
 
 ## Setup
@@ -154,6 +155,10 @@ bt_kbd_timeout_secs = 10
 unlock_step_delay_ms = 500
 wake = "key_space"               # or "wda_unlock"
 
+[lease]
+# state_dir = "/path"            # default: see "Concurrent agents" below
+timeout_secs = 0                 # how long start_session waits for a busy device
+
 [devices."emulator-5554"]
 pin = "1234"                     # optional; never logged
 
@@ -164,7 +169,7 @@ bt_kbd_port = "/dev/cu.usbserial-0002"
 host_port = 8105                 # optional fixed host port
 ```
 
-Environment overrides: `AAT_ADB`, `AAT_BT_KBD`, `AAT_BT_KBD_PORT`. Log level: `AAT_LOG` (default `info`). Logs go
+Environment overrides: `AAT_ADB`, `AAT_BT_KBD`, `AAT_BT_KBD_PORT`, `AAT_STATE_DIR`. Log level: `AAT_LOG` (default `info`). Logs go
 to stderr, because stdout carries MCP.
 
 ## Tools
@@ -174,9 +179,10 @@ one connected device) exists.
 
 | Tool | Purpose |
 |---|---|
-| `list_devices` | Lists Android devices from adb, iOS UDIDs, and active sessions. |
-| `start_session` | `device?`, `platform?`, `app_id?`, `port?`, `launch_helper?`. Allocates a port, forwards, ensures the helper is up, creates a session, and optionally launches the app. |
-| `end_session` | `stop_helper?` (default false). Deletes the session and removes the forward. |
+| `list_devices` | Lists Android devices from adb and iOS UDIDs, each with its `lease` (`available`, `leased_by_me`, or `leased_by_other` with pid, session, client and age), plus this server's sessions. Cleans up stale leases first. |
+| `start_session` | `device?`, `platform?`, `model?`, `app_id?`, `port?`, `launch_helper?`. Leases the device, allocates a port, forwards, ensures the helper is up, creates a session, and optionally launches the app. Without `device`, takes the first connected device matching `platform`/`model` that no other agent holds. |
+| `end_session` | `stop_helper?` (default false). Deletes the session, removes its forward and releases the device lease. |
+| `release_device` | `udid`, `force?`. Frees a lease: your own (ends your session), a crashed server's (cleans it up), or, with `force=true`, a live but stuck server's (terminates that server process). |
 | `get_ui_tree` | Compact annotated outline. `raw=true` returns the XML; `filter_by`/`filter_value` return only matching nodes. |
 | `find_elements` | `by` (`id`, `accessibility_id`, `text`, `class`, `xpath`, `predicate`/`class_chain` on iOS, `uiselector` on Android) and `value`. Returns element IDs with text and rect. |
 | `get_element` | `element_id`, `attributes?`. Returns text, rect and the requested attributes. |
@@ -210,7 +216,8 @@ Button label="Log in" id=login_button [40,600 1000x120] {clickable}
   retry with the same ID.
 - **Each device is isolated.** Every device gets its own host port: Android from 8200 up, forwarded to 6790;
   iOS from 8100 up, forwarded to 8100. Each also gets its own session, helper processes and unlocker. Two
-  devices never share a port. Always pass `device` when you are driving more than one.
+  devices never share a port, even across server processes (see [Concurrent agents](#concurrent-agents)).
+  Always pass `device` when you are driving more than one.
 - **Transport failures and app failures are reported differently.** Every error result is
   `{"error": {"kind", "code", "message", "hint"}}`:
   - `kind: "transport"` means the plumbing broke: the forward dropped, the helper crashed or is not installed,
@@ -228,6 +235,31 @@ Button label="Log in" id=login_button [40,600 1000x120] {clickable}
   (visible to `adb shell ps`, not to other users on the host). rmcp's own logging is capped at `warn`, so
   request payloads are not logged.
   Repeated wrong PINs can lock out or wipe a device, so check `unlock_failed` before you retry.
+
+## Concurrent agents
+
+Every agent session (each Claude Code window, each sub-agent) starts its own server process. They coordinate
+through **leases**: OS advisory locks (`flock`) on files in a shared state directory, `lease.state_dir` /
+`$AAT_STATE_DIR`, defaulting to `$XDG_STATE_HOME/agentic-app-tester`, else
+`~/Library/Application Support/agentic-app-tester` on macOS and `~/.local/state/agentic-app-tester`
+elsewhere. Every server that should coordinate must see the same directory.
+
+- **Device leases** (`devices/<id>.lock` plus a `.json` record: pid, session id, host port, start time, MCP
+  client, helper pid). `start_session` takes the lease; while another server holds it, it fails with
+  `code: "device_busy"` (an `app` error) naming the holder's pid, session and client. Set
+  `lease.timeout_secs` to wait instead. `end_session` releases it. UiAutomator2 and WDA allow one session per
+  device, so this keeps one agent from killing another's session.
+- **Port leases** (`ports/<port>.lock` plus a record). A host port is used only after its lease is held and,
+  for automatic picks, after it was checked to be bindable, so no two servers ever forward the same port.
+- **Crashes.** The kernel drops a dead process's locks, even after SIGKILL. A record whose lock is free is
+  stale: on startup, on `list_devices` and when the lease is next taken, the server removes that one forward
+  (`adb -s <serial> forward --remove tcp:<port>`, never `--remove-all`), and stops the recorded `iproxy` and
+  helper launcher, but only if `ps` shows the same pid with the same start time and command (so a reused pid
+  is never killed).
+- **Stuck holders.** `release_device { udid, force: true }` sends SIGTERM (then SIGKILL) to the holding server
+  process, verified the same way, then cleans up its leases. That server's other sessions end too.
+- `end_session` only removes its own forward. Leases cover sessions; `unlock_device`/`is_locked` without a
+  session do not take one.
 
 ## Flutter apps
 

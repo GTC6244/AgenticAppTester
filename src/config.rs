@@ -16,6 +16,7 @@ use serde::Deserialize;
 pub struct Config {
     pub android: AndroidConfig,
     pub ios: IosConfig,
+    pub lease: LeaseConfig,
     /// Per-device settings keyed by adb serial or iOS UDID.
     pub devices: HashMap<String, DeviceConfig>,
 }
@@ -46,6 +47,29 @@ impl Default for AndroidConfig {
             startup_timeout_secs: 30,
             unlock_step_delay_ms: 300,
         }
+    }
+}
+
+/// Cross-process device / port leases (see `crate::lease`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LeaseConfig {
+    /// Directory holding the lease lock files. Every server process that
+    /// should coordinate must use the same one. Default:
+    /// `$XDG_STATE_HOME/agentic-app-tester`, else
+    /// `~/Library/Application Support/agentic-app-tester` (macOS) or
+    /// `~/.local/state/agentic-app-tester`. Env: `AAT_STATE_DIR`.
+    pub state_dir: Option<PathBuf>,
+    /// How long `start_session` waits for a device leased by another process
+    /// before failing with `device_busy` (0 = fail fast).
+    pub timeout_secs: u64,
+}
+
+impl LeaseConfig {
+    pub fn dir(&self) -> PathBuf {
+        self.state_dir
+            .clone()
+            .unwrap_or_else(crate::lease::default_state_dir)
     }
 }
 
@@ -161,6 +185,9 @@ impl Config {
         if let Some(v) = get("AAT_BT_KBD_PORT") {
             self.ios.bt_kbd_port = Some(v);
         }
+        if let Some(v) = get("AAT_STATE_DIR").filter(|v| !v.is_empty()) {
+            self.lease.state_dir = Some(v.into());
+        }
     }
 
     pub fn device(&self, id: &str) -> DeviceConfig {
@@ -202,6 +229,9 @@ mod tests {
             bt_kbd = "/usr/local/bin/bt-kbd"
             forward_command = []
             wake = "wda_unlock"
+            [lease]
+            state_dir = "/tmp/aat-state"
+            timeout_secs = 5
             [devices."emulator-5554"]
             pin = "1234"
             [devices."0000-ABC"]
@@ -216,6 +246,8 @@ mod tests {
         assert_eq!(cfg.android.port_range, [9000, 9001]);
         assert!(cfg.ios.forward_command.is_empty());
         assert_eq!(cfg.ios.wake, IosWake::WdaUnlock);
+        assert_eq!(cfg.lease.dir(), PathBuf::from("/tmp/aat-state"));
+        assert_eq!(cfg.lease.timeout_secs, 5);
         let d = cfg.device("0000-ABC");
         assert!(d.alphanumeric);
         assert!(!format!("{cfg:?}").contains("1234"));
@@ -234,8 +266,10 @@ mod tests {
         cfg.apply_env(|k| match k {
             "AAT_BT_KBD_PORT" => Some("/dev/x".into()),
             "AAT_ADB" => Some("/a/adb".into()),
+            "AAT_STATE_DIR" => Some("/s".into()),
             _ => None,
         });
+        assert_eq!(cfg.lease.dir(), PathBuf::from("/s"));
         assert_eq!(cfg.ios.bt_kbd_port.as_deref(), Some("/dev/x"));
         assert_eq!(cfg.android.adb, "/a/adb");
     }
