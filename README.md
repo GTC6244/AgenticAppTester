@@ -61,10 +61,10 @@ instrumentation package `io.appium.uiautomator2.server.test` (built by the upstr
 see [Credits](#credits)).
 
 1. Install `adb` (Android platform-tools) and enable USB debugging on the device (or use an emulator).
-2. That's it: `start_session` installs the helper itself. When `/status` does not answer, it checks the
-   installed helper (`dumpsys package io.appium.uiautomator2.server` → `versionName`, plus the test package)
+2. That's it: `start_session` installs the helper itself. Before using the helper (even one that is already
+   running, so an old copy left by another tool is not reused), it checks the installed helper (`dumpsys package io.appium.uiautomator2.server` → `versionName`, plus the test package)
    and, if either package is missing or the version is not the pinned one, uninstalls **both** and installs the
-   pinned pair with `adb install -r -t`. The two APKs are signed together, so they are always replaced as a
+   pinned pair with `adb install -r -t` (with `launch_helper=false` the helper is left alone). The two APKs are signed together, so they are always replaced as a
    pair. When the pinned version is already installed, nothing is installed. `list_devices` reports
    `helper: {installed, test_installed, pinned, up_to_date}` for every connected Android device.
 3. It then forwards a host port (8200+) to device port 6790 and launches:

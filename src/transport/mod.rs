@@ -83,6 +83,12 @@ impl AndroidTransport {
             .forward(serial, host_port, self.cfg.helper_device_port)
             .await?;
         let client = HelperClient::for_port(host_port);
+        // Provision first: a helper of another version that is already
+        // running (an earlier session, another tool) would otherwise answer
+        // /status and bypass the pin. Reinstalling stops it.
+        if launch_helper {
+            self.ensure_installed(serial).await?;
+        }
         if client.is_ready().await {
             return Ok(client);
         }
@@ -93,7 +99,6 @@ impl AndroidTransport {
             )
             .with_hint("Start it, or call start_session with launch_helper=true."));
         }
-        self.ensure_installed(serial).await?;
         procs.kill_helper();
         procs.helper = Some(self.adb.start_uia2_instrumentation(serial).await?);
         let timeout = Duration::from_secs(self.cfg.startup_timeout_secs);
@@ -259,17 +264,42 @@ mod tests {
         }
     }
 
+    /// A device with `version` of the UiA2 helper server (and the test
+    /// package) installed.
+    fn device_with(version: String) -> FakeRunner {
+        FakeRunner::new(move |c| {
+            Ok(if c.args.contains(&"pm".to_string()) {
+                let pkg = c.args.last().unwrap();
+                Output::ok(format!("package:{pkg}\n"))
+            } else if c.args.contains(&"dumpsys".to_string()) {
+                Output::ok(format!(
+                    "  Package [{UIA2_SERVER_PKG}] (1):\n    versionName={version}\n"
+                ))
+            } else {
+                Output::ok("")
+            })
+        })
+    }
+
+    fn pinned_device() -> FakeRunner {
+        device_with(provision::HelperPin::builtin().version)
+    }
+
     #[tokio::test]
     async fn android_forward_when_helper_already_running() {
         let server = ready_server().await;
         let port = server.address().port();
-        let runner = FakeRunner::default();
+        let runner = pinned_device();
         let t = android(runner.clone(), AndroidConfig::default());
         let mut procs = HelperProcesses::default();
         t.setup("emu-1", port, true, &mut procs).await.unwrap();
         assert_eq!(
             runner.lines(),
-            [format!("adb -s emu-1 forward tcp:{port} tcp:6790")]
+            [
+                format!("adb -s emu-1 forward tcp:{port} tcp:6790"),
+                format!("adb -s emu-1 shell dumpsys package {UIA2_SERVER_PKG}"),
+                "adb -s emu-1 shell pm list packages io.appium.uiautomator2.server.test".into(),
+            ]
         );
         assert!(runner.spawn_lines().is_empty());
 
@@ -281,22 +311,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn android_running_outdated_helper_is_replaced_not_reused() {
+        // An old helper answers /status, but the pin still applies: both
+        // packages are reinstalled before the readiness check.
+        let server = ready_server().await;
+        let port = server.address().port();
+        let runner = device_with("1.0.0".into());
+        let dir = tempfile::tempdir().unwrap();
+        let (sp, tp) = (dir.path().join("server.apk"), dir.path().join("test.apk"));
+        std::fs::write(&sp, "s").unwrap();
+        std::fs::write(&tp, "t").unwrap();
+        let cfg = AndroidConfig {
+            server_apk: Some(sp.clone()),
+            test_apk: Some(tp.clone()),
+            helper_version: Some("9.9.9".into()),
+            helper_server_sha256: Some(provision::sha256_hex(b"s")),
+            helper_test_sha256: Some(provision::sha256_hex(b"t")),
+            ..Default::default()
+        };
+        let t = android(runner.clone(), cfg);
+        // The fake device keeps reporting 1.0.0 after the install, so the
+        // post-install check fails; what matters is that it was attempted.
+        let e = t
+            .setup("emu-1", port, true, &mut HelperProcesses::default())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code::HELPER_INSTALL_FAILED);
+        let lines = runner.lines();
+        assert!(lines.contains(&format!("adb -s emu-1 uninstall {UIA2_SERVER_PKG}")));
+        assert!(lines.contains(&format!("adb -s emu-1 install -r -t {}", sp.display())));
+
+        // Without launch_helper the user manages the helper: no provisioning.
+        let runner = device_with("1.0.0".into());
+        let t = android(runner.clone(), AndroidConfig::default());
+        t.setup("emu-1", port, false, &mut HelperProcesses::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.lines(),
+            [format!("adb -s emu-1 forward tcp:{port} tcp:6790")]
+        );
+    }
+
+    #[tokio::test]
     async fn android_launches_instrumentation_when_status_fails() {
         let port = free_port();
         // The pinned helper is installed: nothing to install.
-        let runner = FakeRunner::new(|c| {
-            Ok(if c.args.contains(&"pm".to_string()) {
-                let pkg = c.args.last().unwrap();
-                Output::ok(format!("package:{pkg}\n"))
-            } else if c.args.contains(&"dumpsys".to_string()) {
-                let v = provision::HelperPin::builtin().version;
-                Output::ok(format!(
-                    "  Package [{UIA2_SERVER_PKG}] (1):\n    versionName={v}\n"
-                ))
-            } else {
-                Output::ok("")
-            })
-        });
+        let runner = pinned_device();
         let cfg = AndroidConfig {
             startup_timeout_secs: 0,
             ..Default::default()

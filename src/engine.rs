@@ -1444,11 +1444,19 @@ mod tests {
         let mut cfg = Config::default();
         cfg.lease.state_dir = Some(crate::lease::tests::temp_dir());
         cfg.flutter.discovery_timeout_ms = 300;
+        // Never download the UiA2 helper or touch the user's cache.
+        cfg.android.helper_cache_dir = Some(crate::lease::tests::temp_dir());
+        cfg.android.helper_release_url = "http://127.0.0.1:9/unused".into();
         cfg
     }
 
+    /// `runner` on a device with the pinned UiA2 helper installed.
+    fn pinned(runner: &FakeRunner) -> FakeRunner {
+        runner.with_uia2_helper(&crate::transport::provision::HelperPin::builtin().version)
+    }
+
     fn engine(runner: FakeRunner) -> Engine {
-        let mut e = Engine::with_probe(test_cfg(), Arc::new(runner), Arc::new(|_| true));
+        let mut e = Engine::with_probe(test_cfg(), Arc::new(pinned(&runner)), Arc::new(|_| true));
         e.poll = Duration::from_millis(5);
         e.forward_grace = Duration::from_millis(5);
         e.tree_retry_delay = Duration::ZERO;
@@ -1572,7 +1580,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| true));
         e.unlock_delay_override = Some(Duration::ZERO);
         let v = e.unlock_device(Some("emu-1"), None).await.unwrap();
         assert_eq!(v["outcome"]["mechanism"], "adb");
@@ -1699,7 +1707,7 @@ mod tests {
         cfg.ios.wda_device_port = server.address().port();
         let runner = FakeRunner::default();
         // The probe reports every port busy, as WDA's own port is.
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| false));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| false));
         e.poll = Duration::from_millis(5);
         e.forward_grace = Duration::from_millis(50);
         let v = e
@@ -1803,7 +1811,7 @@ mod tests {
     fn flutter_engine(runner: &FakeRunner, vm_port: u16) -> Engine {
         let mut cfg = test_cfg();
         cfg.flutter.port_range = [vm_port, vm_port];
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| true));
         e.poll = Duration::from_millis(5);
         e.tree_retry_delay = Duration::ZERO;
         e
@@ -1955,7 +1963,7 @@ mod tests {
         let mut cfg = test_cfg();
         cfg.flutter.port_range = [vm.port, vm.port];
         cfg.flutter.discovery_timeout_ms = 4000;
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| true));
         e.poll = Duration::from_millis(5);
         let v = e
             .start_session(
@@ -2133,7 +2141,7 @@ mod tests {
         });
         let mut cfg = test_cfg();
         cfg.flutter.port_range = [vm_port, vm_port];
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| true));
         e.poll = Duration::from_millis(5);
         e.forward_grace = Duration::from_millis(20);
         let v = e
@@ -2205,7 +2213,7 @@ mod tests {
         let mut cfg = test_cfg();
         cfg.ios.forward_command = Vec::new();
         cfg.ios.wda_device_port = server.address().port();
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| false));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| false));
         e.poll = Duration::from_millis(5);
         e.forward_grace = Duration::from_millis(20);
         (e, runner)
@@ -2397,7 +2405,7 @@ mod tests {
         // (flock locks are per open file).
         let mk = || {
             let mut e =
-                Engine::with_probe(cfg.clone(), Arc::new(runner.clone()), Arc::new(|_| true));
+                Engine::with_probe(cfg.clone(), Arc::new(pinned(&runner)), Arc::new(|_| true));
             e.poll = Duration::from_millis(5);
             e
         };

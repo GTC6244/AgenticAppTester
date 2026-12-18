@@ -319,6 +319,31 @@ pub mod fake {
             }
         }
 
+        /// The same fake (shared recordings) on a device that has `version`
+        /// of the UiA2 helper server and its test package installed: answers
+        /// the provisioning queries and passes everything else through.
+        pub fn with_uia2_helper(&self, version: &str) -> Self {
+            use crate::transport::adb::{UIA2_SERVER_PKG, UIA2_TEST_PKG};
+            let inner = self.responder.clone();
+            let dumpsys =
+                format!("  Package [{UIA2_SERVER_PKG}] (1):\n    versionName={version}\n");
+            Self {
+                runs: self.runs.clone(),
+                spawns: self.spawns.clone(),
+                killed: self.killed.clone(),
+                responder: Arc::new(move |c| {
+                    let a = c.args.join(" ");
+                    if a.ends_with(&format!("dumpsys package {UIA2_SERVER_PKG}")) {
+                        Ok(Output::ok(dumpsys.clone()))
+                    } else if a.ends_with(&format!("pm list packages {UIA2_TEST_PKG}")) {
+                        Ok(Output::ok(format!("package:{UIA2_TEST_PKG}\n")))
+                    } else {
+                        inner(c)
+                    }
+                }),
+            }
+        }
+
         /// Each run as "program arg1 arg2 ..." (unredacted, for assertions).
         pub fn lines(&self) -> Vec<String> {
             self.runs
