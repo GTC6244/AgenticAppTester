@@ -51,6 +51,10 @@ pub struct AndroidConfig {
     pub helper_release_url: String,
     pub startup_timeout_secs: u64,
     pub unlock_step_delay_ms: u64,
+    /// After the PIN and ENTER, how long the lock state is re-read (nothing
+    /// more is typed) before the unlock counts as failed: the keyguard keeps
+    /// reporting "showing" while its dismiss animation runs.
+    pub unlock_verify_timeout_ms: u64,
     /// While the UiA2 helper is being installed, tap the positive button of
     /// the OEM install confirmation dialog (MIUI/HyperOS, ColorOS, vivo,
     /// package installer), but only when the dialog names the helper package
@@ -89,6 +93,7 @@ impl Default for AndroidConfig {
             helper_release_url: crate::transport::provision::DEFAULT_RELEASE_URL.into(),
             startup_timeout_secs: 30,
             unlock_step_delay_ms: 300,
+            unlock_verify_timeout_ms: 3000,
             auto_accept_install_prompts: true,
             install_prompt_buttons: None,
         }

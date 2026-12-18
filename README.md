@@ -436,6 +436,7 @@ helper_release_url = "https://github.com/appium/appium-uiautomator2-server/relea
 # test_apk   = "/path/uia2-test.apk"
 startup_timeout_secs = 30
 unlock_step_delay_ms = 300
+unlock_verify_timeout_ms = 3000  # after the PIN, re-read the lock state this long (keyguard dismiss animation)
 auto_accept_install_prompts = true   # tap our own helper's OEM install prompts (see "OEM install settings")
 # install_prompt_buttons = ["Install", "Continue installation", "Allow"]   # override the button texts
 

@@ -451,6 +451,7 @@ impl Engine {
             adb: self.adb.clone(),
             serial: serial.to_string(),
             step_delay: self.unlock_delay(self.cfg.android.unlock_step_delay_ms),
+            verify_timeout: self.unlock_delay(self.cfg.android.unlock_verify_timeout_ms),
         }
     }
 

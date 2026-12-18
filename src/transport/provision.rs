@@ -498,6 +498,11 @@ impl Provisioner<'_> {
             adb: self.adb.clone(),
             serial: serial.to_string(),
             step_delay: self.unlock_step_delay,
+            verify_timeout: if self.unlock_step_delay.is_zero() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(self.cfg.unlock_verify_timeout_ms)
+            },
         };
         match unlocker.is_locked().await {
             Ok(true) => match &self.pin {
