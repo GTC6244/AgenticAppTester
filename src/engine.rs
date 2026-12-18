@@ -983,6 +983,19 @@ mod tests {
         );
         assert_eq!(e.android_ports.get("emu-1"), None);
         assert!(e.session(Some("emu-1")).is_err());
+        // The device lease is given back, so another server can take it.
+        assert!(!e.holds("emu-1"));
+        let other = Leases::new(
+            e.cfg.lease.dir(),
+            Arc::new(FakeRunner::default()),
+            "adb",
+            Duration::ZERO,
+        );
+        other
+            .acquire_device("emu-1", Platform::Android, None, false)
+            .await
+            .unwrap();
+        assert!(other.port_holder(port).is_none(), "port lease released");
     }
 
     #[tokio::test]
