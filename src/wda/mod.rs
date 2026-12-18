@@ -572,6 +572,44 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+
+        // XCTest exits with only the DeviceSupport line: that is the cause.
+        let runner = FakeRunner::default()
+            .with_spawn(|_| ("Error locating DeviceSupport directory".into(), Some(65)));
+        let e = Echo(runner)
+            .ensure_running(&target(), &client, Duration::from_secs(30), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, code::XCODE_TOO_OLD);
+
+        // Next to "Unlock ... to Continue", the lock is confirmed with
+        // devicectl as usual instead of being reported as xcode_too_old.
+        let both = || {
+            FakeRunner::default().with_spawn(|_| {
+                (
+                    format!(
+                        "Error locating DeviceSupport directory\n{}",
+                        include_str!("fixtures/xcodebuild_unlock_to_continue.txt")
+                    ),
+                    None,
+                )
+            })
+        };
+        let e = LockEcho(both(), Some(true))
+            .ensure_running(&target(), &client, Duration::from_secs(30), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, code::DEVICE_LOCKED);
+        // Unlocked: keep waiting; /status never answers, so the
+        // DeviceSupport line names the cause.
+        let e = LockEcho(both(), Some(false))
+            .ensure_running(&target(), &client, Duration::from_millis(80), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, code::XCODE_TOO_OLD, "{}", e.message);
     }
 
     #[tokio::test]

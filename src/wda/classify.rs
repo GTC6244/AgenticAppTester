@@ -19,7 +19,9 @@ struct Rule {
     matches: fn(&str) -> bool,
 }
 
-/// Checked in order; the first rule matching any line wins.
+/// Checked in order; the first rule matching any line wins, except that
+/// `xcode_too_old` only wins over `ui_automation_disabled` (see
+/// [`classify_except`]).
 const RULES: &[Rule] = &[
     Rule {
         // Ahead of `ui_automation_disabled`: an Xcode too old for the
@@ -160,6 +162,20 @@ pub fn classify_except(output: &str, skip: &[&str]) -> Option<ToolError> {
         .lines()
         .map(|l| (l.to_ascii_lowercase(), l.trim()))
         .collect();
+    let first = first_match(output, &lines, skip)?;
+    if first.code != code::XCODE_TOO_OLD {
+        return Some(first);
+    }
+    // The DeviceSupport line only explains the automation-mode timeout it
+    // causes; it can also show up next to an unrelated failure (or on a run
+    // that still works), so any other specific cause wins over it.
+    let mut others = skip.to_vec();
+    others.extend([code::XCODE_TOO_OLD, code::UI_AUTOMATION_DISABLED]);
+    Some(first_match(output, &lines, &others).unwrap_or(first))
+}
+
+/// The first rule (not in `skip`) matching any of `lines`.
+fn first_match(output: &str, lines: &[(String, &str)], skip: &[&str]) -> Option<ToolError> {
     RULES
         .iter()
         .filter(|r| !skip.contains(&r.code))
@@ -336,6 +352,34 @@ mod tests {
             code_of("The device's iOS 27.0 is not supported by this version of Xcode."),
             Some(code::XCODE_TOO_OLD)
         );
+    }
+
+    /// The DeviceSupport line next to another specific failure: that
+    /// failure is the cause, whatever the line order.
+    #[test]
+    fn other_causes_win_over_the_device_support_line() {
+        let ds = "[MT] DVTDevice: Error locating DeviceSupport directory using Optional(\"arm64e\"): nilError";
+        for (other, want) in [
+            ("Unlock iPhone to Continue", code::DEVICE_LOCKED),
+            (
+                "error: No profiles for 'com.example.WDA' were found",
+                code::PROFILE_MISSING,
+            ),
+            ("ERROR failed to get tunnel info", code::TUNNEL_MISSING),
+        ] {
+            for text in [format!("{ds}\n{other}"), format!("{other}\n{ds}")] {
+                assert_eq!(code_of(&text), Some(want), "{text}");
+            }
+        }
+        // Skipping the other cause brings the DeviceSupport line back.
+        let text = format!("{ds}\nUnlock iPhone to Continue");
+        assert_eq!(
+            classify_except(&text, &[code::DEVICE_LOCKED]).map(|e| e.code),
+            Some(code::XCODE_TOO_OLD)
+        );
+        // Still ahead of the automation timeout it causes.
+        let text = format!("{ds}\nTimed out while enabling automation mode.");
+        assert_eq!(code_of(&text), Some(code::XCODE_TOO_OLD));
     }
 
     /// The automation-mode timeout on a device this Xcode supports (the
