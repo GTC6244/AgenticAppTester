@@ -6,6 +6,11 @@ use crate::error::{ToolError, code};
 /// How many output lines a provisioning error carries.
 pub const TAIL_LINES: usize = 30;
 
+const XCODE_TOO_OLD_HINT: &str = "Install an Xcode that supports the device's iOS version (its iOS SDK, see \
+     `xcodebuild -showsdks`, must have the same major version as the device's iOS, see list_devices os_version; a \
+     beta if no release has it yet), select it with `sudo xcode-select -s` or DEVELOPER_DIR (or set \
+     ios.wda.xcodebuild), then call start_session again. \"Enable UI Automation\" on the phone does not help.";
+
 struct Rule {
     code: &'static str,
     what: &'static str,
@@ -14,8 +19,24 @@ struct Rule {
     matches: fn(&str) -> bool,
 }
 
-/// Checked in order; the first rule matching any line wins.
+/// Checked in order; the first rule matching any line wins, except that
+/// `xcode_too_old` only wins over `ui_automation_disabled` (see
+/// [`classify_except`]).
 const RULES: &[Rule] = &[
+    Rule {
+        // Ahead of `ui_automation_disabled`: an Xcode too old for the
+        // device's iOS prints this, then XCTest times out "enabling
+        // automation mode" as if UI automation were off.
+        code: code::XCODE_TOO_OLD,
+        what: "the selected Xcode has no device support for this device's iOS version, so XCTest cannot start \
+               WebDriverAgent",
+        hint: XCODE_TOO_OLD_HINT,
+        matches: |l| {
+            l.contains("error locating devicesupport directory")
+                || l.contains("could not locate device support files")
+                || l.contains("is not supported by this version of xcode")
+        },
+    },
     Rule {
         code: code::UI_AUTOMATION_DISABLED,
         what: "iOS has not allowed UI automation on this device, so XCTest cannot start WebDriverAgent",
@@ -23,7 +44,9 @@ const RULES: &[Rule] = &[
                Touch ID / Face ID or the passcode). The Developer menu only shows with Developer Mode on (Settings > \
                Privacy & Security > Developer Mode). If iOS shows \"Enable UI Automation\" when a session starts, \
                confirm it there; iOS can ask again later (for example after an update or restart), so check the \
-               switch even if it was set before. This is not a locked phone: no passcode is typed for it.",
+               switch even if it was set before. This is not a locked phone: no passcode is typed for it. If the \
+               switch is on, check that Xcode supports the device's iOS: list_devices shows os_version and \
+               xcode_supported (an Xcode older than the device's iOS fails the same way; that is xcode_too_old).",
         matches: |l| {
             l.contains("enabling automation mode")
                 || l.contains("enable ui automation")
@@ -139,6 +162,20 @@ pub fn classify_except(output: &str, skip: &[&str]) -> Option<ToolError> {
         .lines()
         .map(|l| (l.to_ascii_lowercase(), l.trim()))
         .collect();
+    let first = first_match(output, &lines, skip)?;
+    if first.code != code::XCODE_TOO_OLD {
+        return Some(first);
+    }
+    // The DeviceSupport line only explains the automation-mode timeout it
+    // causes; it can also show up next to an unrelated failure (or on a run
+    // that still works), so any other specific cause wins over it.
+    let mut others = skip.to_vec();
+    others.extend([code::XCODE_TOO_OLD, code::UI_AUTOMATION_DISABLED]);
+    Some(first_match(output, &lines, &others).unwrap_or(first))
+}
+
+/// The first rule (not in `skip`) matching any of `lines`.
+fn first_match(output: &str, lines: &[(String, &str)], skip: &[&str]) -> Option<ToolError> {
     RULES
         .iter()
         .filter(|r| !skip.contains(&r.code))
@@ -234,8 +271,12 @@ mod tests {
                 code::DEVICE_LOCKED,
             ),
             (
-                include_str!("fixtures/xcodebuild_ui_automation_timeout.txt"),
-                code::UI_AUTOMATION_DISABLED,
+                include_str!("fixtures/xcodebuild_device_support_timeout.txt"),
+                code::XCODE_TOO_OLD,
+            ),
+            (
+                include_str!("fixtures/xcodebuild_device_support_missing.txt"),
+                code::XCODE_TOO_OLD,
             ),
             (
                 include_str!("fixtures/goios_tunnel_ls_no_agent.txt"),
@@ -278,8 +319,72 @@ mod tests {
         }
     }
 
-    /// Captured with the phone unlocked while iOS waited for the "Enable UI
-    /// Automation" confirmation: not a lock, and no rule but this one fits.
+    /// Xcode 26.3 (iOS 26.2 SDK) against an iOS 27.2.1 iPhone with "Enable
+    /// UI Automation" on: the DeviceSupport error wins over the automation
+    /// timeout it causes.
+    #[test]
+    fn an_xcode_too_old_for_the_device_is_not_ui_automation() {
+        for text in [
+            include_str!("fixtures/xcodebuild_device_support_timeout.txt"),
+            include_str!("fixtures/xcodebuild_device_support_missing.txt"),
+        ] {
+            let e = classify(text).unwrap();
+            assert_eq!(e.code, code::XCODE_TOO_OLD);
+            assert!(
+                e.message.contains("Error locating DeviceSupport directory"),
+                "{}",
+                e.message
+            );
+            let hint = e.hint.unwrap();
+            assert!(hint.contains("Install an Xcode that supports"), "{hint}");
+            // Without the rule it would read as UI automation being off.
+            assert_eq!(
+                classify_except(text, &[code::XCODE_TOO_OLD]).map(|e| e.code),
+                Some(code::UI_AUTOMATION_DISABLED)
+            );
+        }
+        // Only the DeviceSupport line, still streaming: classified too
+        // (`wait_ready` decides whether to wait on it).
+        let first = "2026-12-18 08:39:11.302 xcodebuild[1:2] [MT] DVTDevice: Error locating DeviceSupport \
+                     directory using Optional(\"arm64e\") or Optional(\"arm64e\"): nilError";
+        assert_eq!(code_of(first), Some(code::XCODE_TOO_OLD));
+        assert_eq!(
+            code_of("The device's iOS 27.0 is not supported by this version of Xcode."),
+            Some(code::XCODE_TOO_OLD)
+        );
+    }
+
+    /// The DeviceSupport line next to another specific failure: that
+    /// failure is the cause, whatever the line order.
+    #[test]
+    fn other_causes_win_over_the_device_support_line() {
+        let ds = "[MT] DVTDevice: Error locating DeviceSupport directory using Optional(\"arm64e\"): nilError";
+        for (other, want) in [
+            ("Unlock iPhone to Continue", code::DEVICE_LOCKED),
+            (
+                "error: No profiles for 'com.example.WDA' were found",
+                code::PROFILE_MISSING,
+            ),
+            ("ERROR failed to get tunnel info", code::TUNNEL_MISSING),
+        ] {
+            for text in [format!("{ds}\n{other}"), format!("{other}\n{ds}")] {
+                assert_eq!(code_of(&text), Some(want), "{text}");
+            }
+        }
+        // Skipping the other cause brings the DeviceSupport line back.
+        let text = format!("{ds}\nUnlock iPhone to Continue");
+        assert_eq!(
+            classify_except(&text, &[code::DEVICE_LOCKED]).map(|e| e.code),
+            Some(code::XCODE_TOO_OLD)
+        );
+        // Still ahead of the automation timeout it causes.
+        let text = format!("{ds}\nTimed out while enabling automation mode.");
+        assert_eq!(code_of(&text), Some(code::XCODE_TOO_OLD));
+    }
+
+    /// The automation-mode timeout on a device this Xcode supports (the
+    /// captured run minus its DeviceSupport line): not a lock, and no rule
+    /// but this one fits.
     #[test]
     fn ui_automation_timeout_is_not_a_lock() {
         let text = include_str!("fixtures/xcodebuild_ui_automation_timeout.txt");
@@ -289,7 +394,9 @@ mod tests {
             e.message
                 .contains("Timed out while enabling automation mode")
         );
-        assert!(e.hint.unwrap().contains("Enable UI Automation"));
+        let hint = e.hint.unwrap();
+        assert!(hint.contains("Enable UI Automation"));
+        assert!(hint.contains("xcode_supported"), "{hint}");
         assert!(classify_except(text, &[code::UI_AUTOMATION_DISABLED]).is_none());
         // The preflight line is only a lock candidate and can be skipped.
         let preflight = include_str!("fixtures/xcodebuild_unlock_to_continue.txt");

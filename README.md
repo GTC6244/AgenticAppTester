@@ -323,7 +323,8 @@ Every failure is a `transport` error with a hint. Known causes get their own `co
 | `profile_expired` | The profile expired (7 days on a free account) | Rebuild with `allow_provisioning_updates = true`, or download a new profile, then delete the cache |
 | `developer_cert_not_trusted` | The iPhone does not trust your developer certificate yet | On the device: Settings > General > VPN & Device Management > your certificate > Trust |
 | `tunnel_missing` | iOS 17+ with `go_ios`, and the go-ios tunnel agent has no tunnel for the device | Install the tunnel agent as a service (checklist step 7 below). The server never runs `sudo`. |
-| `ui_automation_disabled` | iOS 17+ has not allowed UI automation: XCTest "Timed out while enabling automation mode", or iOS is still showing "Enable UI Automation" | On the phone: Settings > Developer > check that **Enable UI Automation** is on (it asks for Touch ID, Face ID or the passcode), or confirm the sheet when it appears. The Developer menu only shows once Developer Mode is on (Settings > Privacy & Security > Developer Mode). iOS can ask again later (seen right after an unlock on iOS 27), so check the switch even if it was set before. Never treated as a lock, so no passcode is typed |
+| `xcode_too_old` | The phone runs a newer iOS major version than the selected Xcode's iOS SDK (for example iOS 27.2.1 with Xcode 26.3, iOS 26.2 SDK), so XCTest cannot run on it. Checked before building or launching (devicectl vs `xcodebuild -showsdks`); also recognised from xcodebuild's `Error locating DeviceSupport directory`, which is followed by "Timed out while enabling automation mode" and used to be misreported as `ui_automation_disabled` | Install an Xcode that supports the phone's iOS (a beta if no release does yet) and select it (`sudo xcode-select -s /Applications/<Xcode>.app`, `DEVELOPER_DIR`, or `ios.wda.xcodebuild`). No phone setting fixes it. `list_devices` shows each iPhone's `os_version` and `xcode_supported` |
+| `ui_automation_disabled` | iOS 17+ has not allowed UI automation: XCTest "Timed out while enabling automation mode", or iOS is still showing "Enable UI Automation" | On the phone: Settings > Developer > check that **Enable UI Automation** is on (it asks for Touch ID, Face ID or the passcode), or confirm the sheet when it appears. The Developer menu only shows once Developer Mode is on (Settings > Privacy & Security > Developer Mode). iOS can ask again later (for example after an update or restart), so check the switch even if it was set before. Never treated as a lock, so no passcode is typed. If the switch is on, check `xcode_supported` in `list_devices`: an Xcode too old for the phone fails the same way (`xcode_too_old`) |
 | `device_locked` | The phone was locked when XCTest launched WDA (confirmed with devicectl where available), and it could not be unlocked automatically | Configure the PIN and the ESP32 keyboard (it then unlocks the phone itself), or unlock it and call `start_session` again |
 | `wda_not_configured` | A required setting or environment variable is missing | See the message |
 | `wda_build_failed` / `wda_install_failed` / `helper_start_failed` | Something else | The message includes the `error:` lines and the last output lines |
@@ -334,7 +335,11 @@ Do these once per Mac and phone. After that, `start_session` needs nobody.
 
 1. **Xcode**: install it and sign in to your Apple account (Xcode > Settings > Accounts). Set `team_id` and a
    unique `bundle_id`, and set `allow_provisioning_updates = true` so Xcode can create and renew profiles and
-   register new devices.
+   register new devices. Xcode's iOS SDK (`xcodebuild -showsdks`) must have the same major version as the phone's
+   iOS or a newer one: Xcode 26.x runs tests on iOS 26.x but not on iOS 27. `list_devices` shows `os_version` and
+   `xcode_supported` for each iPhone; when it is `false`, `start_session` fails at once with `xcode_too_old`.
+   Install a matching Xcode (a beta for a beta iOS), or keep the phone on an iOS your Xcode supports, and update
+   Xcode again whenever the phone moves to a new major iOS.
 2. **Phone**: pair it with the Mac and tap "Trust This Computer". Turn on Developer Mode (Settings > Privacy &
    Security > Developer Mode).
 3. **UI Automation** (iOS 17+): on the phone, open Settings > Developer and turn on **Enable UI Automation**. iOS
@@ -497,7 +502,7 @@ one connected device) exists.
 
 | Tool | Purpose |
 |---|---|
-| `list_devices` | Lists Android devices from adb (with the installed vs pinned UiA2 helper version) and iOS UDIDs, each with its `lease` (`available`, `leased_by_me`, or `leased_by_other` with pid, session, client and age), plus this server's sessions. Cleans up stale leases first. |
+| `list_devices` | Lists Android devices from adb (with the installed vs pinned UiA2 helper version) and iOS UDIDs (with `os_version` and `xcode_supported`: whether the selected Xcode can run WDA on that iOS; `null` when unknown or when the provisioner is not `xcodebuild`), each with its `lease` (`available`, `leased_by_me`, or `leased_by_other` with pid, session, client and age), plus this server's sessions. Cleans up stale leases first. |
 | `start_session` | `device?`, `platform?`, `model?`, `app_id?`, `port?`, `launch_helper?`. Leases the device, allocates a port, forwards, ensures the helper is up, creates a session, and optionally launches the app. Without `device`, takes the first connected device matching `platform`/`model` that no other agent holds. Reports `locked: true\|false` (plus `lock_hint` when locked; with `auto_unlock_on_start` and a `pin` configured it unlocks first and reports `auto_unlocked: true`) and `flutter: {available, mode, capabilities}`. Without `app_id`, the `flutter` block only describes the foreground app at session start (`scope`, `foreground_app`, `note`). |
 | `end_session` | `stop_helper?` (default false). Deletes the session, removes its forward and releases the device lease. |
 | `release_device` | `udid`, `force?`. Frees a lease: your own (ends your session), a crashed server's (cleans it up), or, with `force=true`, a live but stuck server's (terminates that server process). |

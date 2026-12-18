@@ -215,10 +215,18 @@ impl Engine {
         };
         let ios = match self.ios_udids().await {
             Ok(u) => {
+                // iOS version and, when Xcode launches WDA, whether the
+                // selected Xcode can test it.
+                let xcodebuild = (self.cfg.ios.wda.backend(&self.cfg.ios.wda_launch_command)
+                    == crate::config::WdaBackend::Xcodebuild)
+                    .then_some(self.cfg.ios.wda.xcodebuild.as_str());
+                let fields =
+                    crate::wda::support::list_fields(self.runner.as_ref(), xcodebuild, &u).await;
                 let mut out = Vec::new();
-                for id in u {
+                for (id, f) in u.into_iter().zip(fields) {
                     let lease = self.lease_status(&id).await;
-                    out.push(json!({"id": id, "lease": lease}));
+                    out.push(json!({"id": id, "lease": lease,
+                        "os_version": f["os_version"], "xcode_supported": f["xcode_supported"]}));
                 }
                 json!(out)
             }
@@ -1850,6 +1858,44 @@ mod tests {
             .await;
         expect(&s, "POST", "/session", None, json!({"sessionId": "S"})).await;
         s
+    }
+
+    #[tokio::test]
+    async fn ios_devices_list_their_os_version_and_xcode_support() {
+        let runner = FakeRunner::new(|c| {
+            Ok(
+                match (c.program.as_str(), c.args.first().map(String::as_str)) {
+                    ("idevice_id", _) => Output::ok("00008030-0000AAAABBBBCCCC\nOTHER-UDID\n"),
+                    ("xcrun", Some("devicectl")) => {
+                        std::fs::write(
+                            c.args.last().unwrap(),
+                            include_str!("wda/fixtures/devicectl_list_devices.json"),
+                        )
+                        .unwrap();
+                        Output::ok("")
+                    }
+                    (_, Some("-showsdks")) => {
+                        Output::ok(include_str!("wda/fixtures/xcodebuild_showsdks_26_3.json"))
+                    }
+                    _ => Output::ok(""),
+                },
+            )
+        });
+        let mut cfg = test_cfg();
+        cfg.ios.wda.provisioner = crate::config::WdaBackend::Xcodebuild;
+        let xcode = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        let l = xcode.list_devices().await.unwrap();
+        let ios = &l["ios"];
+        assert_eq!(ios[0]["id"], "00008030-0000AAAABBBBCCCC");
+        assert_eq!(ios[0]["os_version"], "27.2.1");
+        assert_eq!(ios[0]["xcode_supported"], false);
+        assert_eq!(ios[0]["lease"]["state"], "available");
+        assert!(ios[1]["os_version"].is_null() && ios[1]["xcode_supported"].is_null());
+
+        // Xcode does not launch WDA here (no provisioner): no verdict.
+        let l = engine(runner).list_devices().await.unwrap();
+        assert_eq!(l["ios"][0]["os_version"], "27.2.1");
+        assert!(l["ios"][0]["xcode_supported"].is_null());
     }
 
     #[test]

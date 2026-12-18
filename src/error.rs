@@ -88,6 +88,10 @@ pub mod code {
     /// Automation" (Settings, Developer) is off, or its Touch ID / passcode
     /// confirmation is waiting on the phone. Never treated as locked.
     pub const UI_AUTOMATION_DISABLED: &str = "ui_automation_disabled";
+    /// The selected Xcode's iOS SDK is older than the device's iOS (major
+    /// version), so XCTest cannot run WebDriverAgent there. Install a newer
+    /// Xcode; no device setting fixes it.
+    pub const XCODE_TOO_OLD: &str = "xcode_too_old";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
