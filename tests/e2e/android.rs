@@ -123,9 +123,14 @@ impl Drop for FailureArtifacts {
     }
 }
 
-/// Clears the round-trip PIN even when the test fails midway.
+const LOCK_AFTER_TIMEOUT: &str = "lock_screen_lock_after_timeout";
+
+/// Clears the round-trip PIN and restores `lock_screen_lock_after_timeout`,
+/// even when the test fails midway.
 struct ClearPin<'a> {
     serial: &'a str,
+    /// The setting's previous value; `None` when it was unset.
+    lock_after: Option<String>,
 }
 
 impl Drop for ClearPin<'_> {
@@ -134,6 +139,13 @@ impl Drop for ClearPin<'_> {
             .args(["-s", self.serial, "shell", "locksettings", "clear", "--old"])
             .arg(ROUNDTRIP_PIN)
             .status();
+        let mut restore = Command::new(adb_bin());
+        restore.args(["-s", self.serial, "shell", "settings"]);
+        match &self.lock_after {
+            Some(v) => restore.args(["put", "secure", LOCK_AFTER_TIMEOUT, v]),
+            None => restore.args(["delete", "secure", LOCK_AFTER_TIMEOUT]),
+        };
+        let _ = restore.status();
     }
 }
 
@@ -160,7 +172,10 @@ fn android_end_to_end() {
         serial: serial.clone(),
         dir: artifacts.clone(),
     };
-    let _ = adb(&serial, &["logcat", "-c"]);
+    // Best effort: some devices refuse to clear a log buffer.
+    let _ = Command::new(adb_bin())
+        .args(["-s", &serial, "logcat", "-c"])
+        .status();
     if let Some(apk) = env("AAT_E2E_AUT_APK") {
         adb(&serial, &["install", "-r", "-g", &apk]);
     }
@@ -418,8 +433,17 @@ fn lock_unlock(c: &mut McpClient, serial: &str, pin: &str) {
 /// unlocks with the right one and clears the PIN again.
 fn pin_roundtrip(c: &mut McpClient, serial: &str) {
     step(c, "PIN round-trip: set PIN");
+    let lock_after = adb(
+        serial,
+        &["shell", "settings", "get", "secure", LOCK_AFTER_TIMEOUT],
+    )
+    .trim()
+    .to_string();
     adb(serial, &["shell", "locksettings", "set-pin", ROUNDTRIP_PIN]);
-    let _clear = ClearPin { serial };
+    let _clear = ClearPin {
+        serial,
+        lock_after: (lock_after != "null" && !lock_after.is_empty()).then_some(lock_after),
+    };
     // Lock as soon as the screen goes off.
     adb(
         serial,
@@ -428,7 +452,7 @@ fn pin_roundtrip(c: &mut McpClient, serial: &str) {
             "settings",
             "put",
             "secure",
-            "lock_screen_lock_after_timeout",
+            LOCK_AFTER_TIMEOUT,
             "0",
         ],
     );
