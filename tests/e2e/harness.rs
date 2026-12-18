@@ -65,6 +65,29 @@ impl ToolOutput {
     }
 }
 
+/// A copy of `msg` with any tool-call `pin` argument and the base64 data of
+/// image content replaced by placeholders, for the transcript.
+pub fn redact(msg: &Value) -> Value {
+    let mut m = msg.clone();
+    if let Some(pin) = m.pointer_mut("/params/arguments/pin") {
+        *pin = json!("***");
+    }
+    if let Some(content) = m
+        .pointer_mut("/result/content")
+        .and_then(Value::as_array_mut)
+    {
+        for c in content {
+            if c["type"] == "image"
+                && let Some(d) = c.get_mut("data")
+            {
+                let len = d.as_str().map_or(0, str::len);
+                *d = json!(format!("<{len} bytes of base64>"));
+            }
+        }
+    }
+    m
+}
+
 pub struct McpClient {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -140,24 +163,7 @@ impl McpClient {
 
     /// Appends a message to the transcript, with PINs and image data elided.
     pub fn record(&mut self, msg: &Value) {
-        let mut m = msg.clone();
-        if let Some(pin) = m.pointer_mut("/params/arguments/pin") {
-            *pin = json!("***");
-        }
-        if let Some(content) = m
-            .pointer_mut("/result/content")
-            .and_then(Value::as_array_mut)
-        {
-            for c in content {
-                if c["type"] == "image"
-                    && let Some(d) = c.get_mut("data")
-                {
-                    let len = d.as_str().map_or(0, str::len);
-                    *d = json!(format!("<{len} bytes of base64>"));
-                }
-            }
-        }
-        let _ = writeln!(self.transcript, "{m}");
+        let _ = writeln!(self.transcript, "{}", redact(msg));
     }
 
     fn send(&mut self, msg: Value) {
@@ -324,5 +330,57 @@ impl Drop for McpClient {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+// These run without a device (no `AAT_E2E` needed), in the CI `check` job.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_elides_pin_argument() {
+        let msg = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "unlock_device", "arguments": {"pin": "4711", "device": "x"}}});
+        let r = redact(&msg);
+        assert_eq!(r["params"]["arguments"]["pin"], "***");
+        assert_eq!(r["params"]["arguments"]["device"], "x");
+        assert!(!r.to_string().contains("4711"));
+        // The original is untouched.
+        assert_eq!(msg["params"]["arguments"]["pin"], "4711");
+    }
+
+    #[test]
+    fn redact_elides_image_data_only() {
+        let msg = json!({"jsonrpc": "2.0", "id": 4, "result": {"content": [
+            {"type": "text", "text": "ok"},
+            {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+        ]}});
+        let r = redact(&msg);
+        assert_eq!(r["result"]["content"][0]["text"], "ok");
+        assert_eq!(r["result"]["content"][1]["data"], "<8 bytes of base64>");
+        assert_eq!(r["result"]["content"][1]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn redact_leaves_other_messages_alone() {
+        let msg = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
+        assert_eq!(redact(&msg), msg);
+    }
+
+    #[test]
+    fn tool_output_json_falls_back_to_string() {
+        let o = ToolOutput {
+            is_error: false,
+            text: "{\"a\":1}".into(),
+            image: None,
+        };
+        assert_eq!(o.json(), json!({"a": 1}));
+        let o = ToolOutput {
+            is_error: false,
+            text: "plain".into(),
+            image: None,
+        };
+        assert_eq!(o.json(), json!("plain"));
     }
 }

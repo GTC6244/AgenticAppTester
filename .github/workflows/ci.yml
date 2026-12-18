@@ -37,6 +37,8 @@ jobs:
         run: cargo clippy --locked --all-targets --features e2e -- -D warnings
       - name: cargo test (no device; runs no E2E)
         run: cargo test --locked
+      - name: E2E harness unit tests (no device; the device suites skip without AAT_E2E)
+        run: cargo test --locked --features e2e --test e2e
 
   android-e2e:
     name: Android E2E (API 34 emulator)
