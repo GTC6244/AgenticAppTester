@@ -512,7 +512,8 @@ impl Engine {
     }
 
     /// The unlocker for a device: its session's, or an ad-hoc one (Android via
-    /// adb; iOS via bt-kbd without WDA lock-state checks).
+    /// adb; iOS refuses to unlock without a WDA session, since it cannot check
+    /// the lock state).
     async fn unlocker(&self, device: Option<&str>) -> Result<(String, Arc<dyn PinUnlocker>)> {
         if let Ok(s) = self.session(device) {
             return Ok((s.device.clone(), s.unlocker.clone()));

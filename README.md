@@ -119,6 +119,8 @@ bt-kbd [--port P] --timeout T type -       # PIN on stdin (+ "\n" when alphanume
 ```
 
 The PIN goes over stdin, never in argv. Lock state is read from WDA `/wda/locked` before and after unlocking.
+So on iOS `unlock_device` needs a session (`start_session` works on a locked phone). Without one it refuses with
+`no_session`, rather than typing the passcode blind into whatever app might have focus.
 
 On Android, `unlock_device` uses adb with a short delay between steps, because typing too fast drops digits:
 `dumpsys window` (to check lock state) → `input keyevent KEYCODE_WAKEUP` → `wm dismiss-keyguard` →

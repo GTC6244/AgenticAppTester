@@ -97,11 +97,19 @@ impl PinUnlocker for Esp32PinUnlocker {
     }
 
     async fn unlock(&self, pin: &Pin) -> Result<UnlockOutcome> {
-        let was_locked = match &self.wda {
-            Some(_) => Some(self.is_locked().await?),
-            None => None,
-        };
-        if was_locked == Some(false) {
+        // Without WDA the lock state is unknown. Typing blind would put the
+        // passcode into whatever text field has focus if the phone is
+        // already unlocked, so refuse instead.
+        if self.wda.is_none() {
+            return Err(ToolError::app(
+                code::NO_SESSION,
+                "iOS unlock needs WebDriverAgent to check the lock state first",
+            )
+            .with_hint(
+                "Call start_session for this device first (WDA runs fine on a locked phone), then unlock_device.",
+            ));
+        }
+        if !self.is_locked().await? {
             return Ok(UnlockOutcome {
                 was_locked: false,
                 locked_after: Some(false),
@@ -139,17 +147,13 @@ impl PinUnlocker for Esp32PinUnlocker {
         self.bt_kbd(cmd, Some(pin.expose())).await?;
         self.pause().await;
 
-        let locked_after = match &self.wda {
-            Some(_) => Some(self.is_locked().await?),
-            None => None,
-        };
-        if locked_after == Some(true) {
+        if self.is_locked().await? {
             return Err(ToolError::app(code::UNLOCK_FAILED, "device is still locked after typing the passcode")
                 .with_hint("The passcode may be wrong (set alphanumeric=true for alphanumeric passcodes), or the lock screen was not ready. Take a screenshot before retrying."));
         }
         Ok(UnlockOutcome {
-            was_locked: was_locked.unwrap_or(true),
-            locked_after,
+            was_locked: true,
+            locked_after: Some(false),
             mechanism: "esp32-bt-keyboard",
         })
     }
@@ -231,10 +235,11 @@ mod tests {
     #[tokio::test]
     async fn alphanumeric_passcode_presses_enter_and_no_port_uses_default() {
         let r = board("connected");
-        let mut u = unlocker(&r, None, true);
+        let wda = wda_locked_sequence(&[true, false]).await;
+        let mut u = unlocker(&r, Some(HelperClient::new(wda.uri())), true);
         u.serial_port = None;
         let out = u.unlock(&Pin::new("s3cret").unwrap()).await.unwrap();
-        assert_eq!(out.locked_after, None);
+        assert_eq!(out.locked_after, Some(false));
         assert_eq!(
             r.lines(),
             [
@@ -249,7 +254,8 @@ mod tests {
     #[tokio::test]
     async fn keyboard_not_connected_is_transport_error() {
         let r = board("advertising");
-        let e = unlocker(&r, None, false)
+        let wda = wda_locked_sequence(&[true]).await;
+        let e = unlocker(&r, Some(HelperClient::new(wda.uri())), false)
             .unlock(&Pin::new("1234").unwrap())
             .await
             .unwrap_err();
@@ -269,7 +275,8 @@ mod tests {
                 Output::ok("")
             })
         });
-        let e = unlocker(&r, None, false)
+        let wda = wda_locked_sequence(&[true]).await;
+        let e = unlocker(&r, Some(HelperClient::new(wda.uri())), false)
             .unlock(&Pin::new("2468").unwrap())
             .await
             .unwrap_err();
@@ -287,6 +294,18 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code, code::UNLOCK_FAILED);
         assert!(!e.is_transport());
+    }
+
+    #[tokio::test]
+    async fn without_wda_refuses_and_types_nothing() {
+        let r = board("connected");
+        let e = unlocker(&r, None, false)
+            .unlock(&Pin::new("1357").unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code::NO_SESSION);
+        assert!(!e.message.contains("1357"));
+        assert!(r.lines().is_empty(), "{:?}", r.lines());
     }
 
     #[tokio::test]
