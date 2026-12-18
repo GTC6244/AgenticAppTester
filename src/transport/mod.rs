@@ -6,9 +6,11 @@
 //! ```
 
 pub mod adb;
+pub mod install_prompt;
 pub mod ports;
 pub mod provision;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,7 @@ use crate::config::{AndroidConfig, IosConfig, expand};
 use crate::error::{Result, ToolError, code};
 use crate::helper::HelperClient;
 use crate::runner::{Background, Cmd, CommandRunner};
+use crate::unlock::Pin;
 
 use adb::{Adb, UIA2_SERVER_PKG};
 
@@ -66,6 +69,10 @@ pub struct AndroidTransport {
     pub adb: Adb,
     pub cfg: AndroidConfig,
     pub poll: Duration,
+    /// Lock-screen PINs by serial (`[devices.<serial>] pin`), used to unlock
+    /// a device before installing the UiA2 helper.
+    pub pins: HashMap<String, String>,
+    pub unlock_step_delay: Duration,
 }
 
 impl AndroidTransport {
@@ -117,9 +124,11 @@ impl AndroidTransport {
     }
 
     async fn ensure_installed(&self, serial: &str) -> Result<()> {
+        let pin = self.pins.get(serial).cloned().map(Pin::new).transpose()?;
         let o = provision::Provisioner {
-            adb: &self.adb,
-            cfg: &self.cfg,
+            pin,
+            unlock_step_delay: self.unlock_step_delay,
+            ..provision::Provisioner::new(&self.adb, &self.cfg)
         }
         .ensure(serial)
         .await?;
@@ -261,6 +270,8 @@ mod tests {
             adb: Adb::new(Arc::new(runner), "adb"),
             cfg,
             poll: Duration::from_millis(10),
+            pins: HashMap::new(),
+            unlock_step_delay: Duration::ZERO,
         }
     }
 

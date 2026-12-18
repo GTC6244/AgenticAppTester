@@ -51,6 +51,26 @@ pub struct AndroidConfig {
     pub helper_release_url: String,
     pub startup_timeout_secs: u64,
     pub unlock_step_delay_ms: u64,
+    /// While the UiA2 helper is being installed, tap the positive button of
+    /// the OEM install confirmation dialog (MIUI/HyperOS, ColorOS, vivo,
+    /// package installer), but only when the dialog names the helper package
+    /// being installed. `false`: never touch the screen during installs.
+    pub auto_accept_install_prompts: bool,
+    /// Positive button texts to tap (case-insensitive; a countdown like
+    /// `(5)` is ignored). Default: `install_prompt::DEFAULT_BUTTONS`.
+    pub install_prompt_buttons: Option<Vec<String>>,
+}
+
+impl AndroidConfig {
+    pub fn install_prompt_buttons(&self) -> Vec<String> {
+        match &self.install_prompt_buttons {
+            Some(b) => b.clone(),
+            None => crate::transport::install_prompt::DEFAULT_BUTTONS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
 }
 
 impl Default for AndroidConfig {
@@ -69,6 +89,8 @@ impl Default for AndroidConfig {
             helper_release_url: crate::transport::provision::DEFAULT_RELEASE_URL.into(),
             startup_timeout_secs: 30,
             unlock_step_delay_ms: 300,
+            auto_accept_install_prompts: true,
+            install_prompt_buttons: None,
         }
     }
 }
@@ -323,6 +345,8 @@ mod tests {
             [android]
             adb = "/opt/adb"
             port_range = [9000, 9001]
+            auto_accept_install_prompts = false
+            install_prompt_buttons = ["Installer"]
             [ios]
             bt_kbd = "/usr/local/bin/bt-kbd"
             forward_command = []
@@ -346,6 +370,15 @@ mod tests {
         assert_eq!(cfg.android.adb, "/opt/adb");
         assert_eq!(cfg.android.helper_device_port, 6790);
         assert_eq!(cfg.android.port_range, [9000, 9001]);
+        assert!(!cfg.android.auto_accept_install_prompts);
+        assert_eq!(cfg.android.install_prompt_buttons(), ["Installer"]);
+        assert!(Config::default().android.auto_accept_install_prompts);
+        assert!(
+            Config::default()
+                .android
+                .install_prompt_buttons()
+                .contains(&"Install".to_string())
+        );
         assert!(cfg.ios.forward_command.is_empty());
         assert_eq!(cfg.ios.wake, IosWake::WdaUnlock);
         assert_eq!(cfg.lease.dir(), PathBuf::from("/tmp/aat-state"));

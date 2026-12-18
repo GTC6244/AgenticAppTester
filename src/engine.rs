@@ -978,6 +978,13 @@ impl Engine {
             adb: self.adb.clone(),
             cfg: self.cfg.android.clone(),
             poll: self.poll,
+            pins: self
+                .cfg
+                .devices
+                .iter()
+                .filter_map(|(id, d)| Some((id.clone(), d.pin.clone()?)))
+                .collect(),
+            unlock_step_delay: self.unlock_delay(self.cfg.android.unlock_step_delay_ms),
         }
     }
 

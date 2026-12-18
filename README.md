@@ -101,17 +101,38 @@ above applies. Otherwise they are treated as a custom build and installed only w
 the fix:
 
 - **Xiaomi (MIUI/HyperOS):** in Developer options, enable **Install via USB** (needs a Mi account sign-in,
-  sometimes a SIM) and **USB debugging (Security settings)**. MIUI shows an on-device confirmation for each
-  `adb install`. The per-app "always allow" does not survive an uninstall, so replacing the helper (which
-  uninstalls both packages first) prompts again, once per APK. If nobody taps Install within about 14 s, the
-  install fails with `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user` (seen on MIUI, API 31), and
-  the device is left without the helper. Unlock the phone, keep it in reach, and call `start_session` again.
+  sometimes a SIM) and **USB debugging (Security settings)**. This one-time setup is still needed. MIUI then
+  shows an on-device confirmation for each `adb install`, and the per-app "always allow" does not survive an
+  uninstall. So replacing the helper (which uninstalls both packages first) prompts again, once per APK. An
+  untapped prompt fails the install after about 14 s with `INSTALL_FAILED_USER_RESTRICTED: Install canceled by
+  user` (seen on MIUI, API 31). The tool taps these prompts for you; see below.
 - **OPPO/realme/OnePlus (ColorOS):** disable **Permission monitoring** and enable **Install via USB**.
   **vivo:** enable **Install via USB**.
 - **Play Protect / package verification** (`INSTALL_FAILED_VERIFICATION_*`): approve the prompt, or turn off
   **Verify apps over USB** (`adb shell settings put global verifier_verify_adb_installs 0`).
 - **`INSTALL_FAILED_UPDATE_INCOMPATIBLE`:** a copy signed with a different key (e.g. a local build) is
   installed and could not be removed. Uninstall both packages by hand, then retry.
+
+**Install prompts are accepted automatically** (`android.auto_accept_install_prompts`, on by default), so
+replacing the helper needs nobody at the phone. The scope is narrow:
+
+- It runs only while the tool's own `adb install` of a hash-verified UiA2 helper APK is in progress, and stops
+  when that command returns.
+- It reads the screen with Android's built-in `uiautomator dump`. It acts only on a dialog from a known
+  installer package (`com.miui.securitycenter`, `com.android.packageinstaller`,
+  `com.google.android.packageinstaller`, and the ColorOS/OPPO/vivo security centers). That dialog must also
+  name the helper package being installed (`io.appium.uiautomator2.server` or `…server.test`, matched as a
+  whole name). A dialog for any other app is never touched.
+- It taps only an *enabled* button whose text is in `android.install_prompt_buttons` (default: Install,
+  Continue installation, Install anyway, Continue, Allow, and their Chinese equivalents; case-insensitive; a
+  countdown suffix such as `(5)` is ignored). It keeps polling through countdowns and multi-step dialogs.
+  Every tap is logged with the button text and coordinates. It never ticks "Remember my choice".
+- If an install is needed while the phone is locked, the tool first unlocks it with the device's configured
+  `pin` (`[devices."<serial>"]`), using the same steps as `unlock_device`. Otherwise it just wakes the screen.
+  If the phone is locked and has no PIN, the install fails as before, and the hint says to configure one.
+
+To turn it off, set `auto_accept_install_prompts = false`. The tool then never reads or touches the screen
+during installs, and the prompts must be tapped by hand.
 
 ### iOS: WebDriverAgent
 
@@ -187,6 +208,8 @@ helper_release_url = "https://github.com/appium/appium-uiautomator2-server/relea
 # test_apk   = "/path/uia2-test.apk"
 startup_timeout_secs = 30
 unlock_step_delay_ms = 300
+auto_accept_install_prompts = true   # tap our own helper's OEM install prompts (see "OEM install settings")
+# install_prompt_buttons = ["Install", "Continue installation", "Allow"]   # override the button texts
 
 [ios]
 wda_device_port = 8100

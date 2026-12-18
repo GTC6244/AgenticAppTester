@@ -294,6 +294,7 @@ pub mod fake {
     use std::sync::{Arc, Mutex};
 
     type Responder = dyn Fn(&Cmd) -> Result<Output> + Send + Sync;
+    type Hold = dyn Fn(&Cmd) -> bool + Send + Sync;
 
     #[derive(Clone)]
     pub struct FakeRunner {
@@ -301,6 +302,7 @@ pub mod fake {
         pub spawns: Arc<Mutex<Vec<Cmd>>>,
         pub killed: Arc<Mutex<Vec<String>>>,
         responder: Arc<Responder>,
+        hold: Option<Arc<Hold>>,
     }
 
     impl Default for FakeRunner {
@@ -316,7 +318,16 @@ pub mod fake {
                 spawns: Default::default(),
                 killed: Default::default(),
                 responder: Arc::new(f),
+                hold: None,
             }
+        }
+
+        /// The same fake, but a command for which `hold` returns true does
+        /// not answer (it stays pending, like a slow `adb install`) until
+        /// `hold` returns false; then the responder answers it.
+        pub fn hold_while(mut self, hold: impl Fn(&Cmd) -> bool + Send + Sync + 'static) -> Self {
+            self.hold = Some(Arc::new(hold));
+            self
         }
 
         /// The same fake (shared recordings) on a device that has `version`
@@ -331,6 +342,7 @@ pub mod fake {
                 runs: self.runs.clone(),
                 spawns: self.spawns.clone(),
                 killed: self.killed.clone(),
+                hold: self.hold.clone(),
                 responder: Arc::new(move |c| {
                     let a = c.args.join(" ");
                     if a.ends_with(&format!("dumpsys package {UIA2_SERVER_PKG}")) {
@@ -398,6 +410,11 @@ pub mod fake {
     impl CommandRunner for FakeRunner {
         async fn run(&self, cmd: &Cmd) -> Result<Output> {
             self.runs.lock().unwrap().push(cmd.clone());
+            if let Some(hold) = &self.hold {
+                while hold(cmd) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
             (self.responder)(cmd)
         }
 

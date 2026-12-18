@@ -11,6 +11,10 @@
 //!   missing or the version is not the pinned one, both are uninstalled and
 //!   reinstalled with `adb install -r -t`, because the two must come from the
 //!   same release (same signing key). The pinned version installed is a no-op.
+//! - **Install prompts.** Before installing, a locked device is unlocked
+//!   with its configured PIN (else just woken), and while each `adb install`
+//!   runs, the OEM confirmation dialog for that helper package is accepted
+//!   (see `install_prompt`; `android.auto_accept_install_prompts`).
 //! - **Failures.** `INSTALL_FAILED_*` results are `transport` errors with
 //!   remediation text (OEM "Install via USB", Play Protect, signatures, …).
 
@@ -23,8 +27,11 @@ use sha2::{Digest, Sha256};
 
 use crate::config::AndroidConfig;
 use crate::error::{Result, ToolError, code};
+use crate::unlock::adb::AdbPinUnlocker;
+use crate::unlock::{Pin, PinUnlocker};
 
 use super::adb::{Adb, UIA2_SERVER_PKG, UIA2_TEST_PKG};
+use super::install_prompt;
 
 /// Where the UiA2 helper releases are published (upstream project:
 /// appium-uiautomator2-server).
@@ -241,6 +248,24 @@ struct Apks {
 pub struct Provisioner<'a> {
     pub adb: &'a Adb,
     pub cfg: &'a AndroidConfig,
+    /// The device's lock-screen PIN, used to unlock it before an install so
+    /// the install prompt can be accepted.
+    pub pin: Option<Pin>,
+    pub unlock_step_delay: Duration,
+    /// Pause between screen reads while an install runs.
+    pub prompt_poll: Duration,
+}
+
+impl<'a> Provisioner<'a> {
+    pub fn new(adb: &'a Adb, cfg: &'a AndroidConfig) -> Self {
+        Self {
+            adb,
+            cfg,
+            pin: None,
+            unlock_step_delay: Duration::from_millis(cfg.unlock_step_delay_ms),
+            prompt_poll: Duration::from_millis(500),
+        }
+    }
 }
 
 impl Provisioner<'_> {
@@ -308,6 +333,11 @@ impl Provisioner<'_> {
             None => self.fetch(&pin).await?,
         };
         tracing::info!(serial, %describe, "installing the UiA2 helper");
+        let locked_without_pin = if self.cfg.auto_accept_install_prompts {
+            self.prepare_screen(serial).await?
+        } else {
+            false
+        };
         // Both packages must come from one release (same signing key), so a
         // partial or mismatched pair is replaced as a whole.
         if have.test_installed {
@@ -316,8 +346,20 @@ impl Provisioner<'_> {
         if have.server_version.is_some() {
             self.uninstall(serial, UIA2_SERVER_PKG).await;
         }
-        self.install(serial, UIA2_SERVER_PKG, &apks.server).await?;
-        self.install(serial, UIA2_TEST_PKG, &apks.test).await?;
+        let installs = async {
+            self.install(serial, UIA2_SERVER_PKG, &apks.server).await?;
+            self.install(serial, UIA2_TEST_PKG, &apks.test).await
+        };
+        if let Err(mut e) = installs.await {
+            if locked_without_pin && e.code == code::HELPER_INSTALL_FAILED {
+                e.hint = Some(format!(
+                    "The device was locked and no PIN is configured for it, so the install prompt could \
+                     not be accepted: set `pin` under [devices.\"{serial}\"] (or unlock it). {}",
+                    e.hint.unwrap_or_default()
+                ));
+            }
+            return Err(e);
+        }
 
         let now = installed(self.adb, serial).await?;
         let complete = now.test_installed
@@ -448,6 +490,44 @@ impl Provisioner<'_> {
         Ok(())
     }
 
+    /// Wakes the device and, if it is locked, unlocks it with the configured
+    /// PIN. Returns `true` when it is locked and there is no PIN (the install
+    /// then goes ahead and fails as usual if the ROM prompts).
+    async fn prepare_screen(&self, serial: &str) -> Result<bool> {
+        let unlocker = AdbPinUnlocker {
+            adb: self.adb.clone(),
+            serial: serial.to_string(),
+            step_delay: self.unlock_step_delay,
+        };
+        match unlocker.is_locked().await {
+            Ok(true) => match &self.pin {
+                Some(pin) => {
+                    tracing::info!(serial, "unlocking the device to install the UiA2 helper");
+                    unlocker.unlock(pin).await?;
+                    Ok(false)
+                }
+                None => {
+                    tracing::warn!(
+                        serial,
+                        "the device is locked and has no PIN configured; an install prompt cannot be accepted"
+                    );
+                    Ok(true)
+                }
+            },
+            Ok(false) => {
+                let _ = self
+                    .adb
+                    .shell(serial, ["input", "keyevent", "KEYCODE_WAKEUP"])
+                    .await;
+                Ok(false)
+            }
+            Err(e) => {
+                tracing::debug!(serial, error = %e, "lock state unknown before the helper install");
+                Ok(false)
+            }
+        }
+    }
+
     async fn uninstall(&self, serial: &str, pkg: &str) {
         match self.adb.run(serial, ["uninstall", pkg]).await {
             Ok(o) if o.success() => {}
@@ -460,11 +540,21 @@ impl Provisioner<'_> {
 
     async fn install(&self, serial: &str, pkg: &str, apk: &Path) -> Result<()> {
         let apk = apk.to_string_lossy().into_owned();
-        let out = match self
-            .adb
-            .run(serial, ["install", "-r", "-t", apk.as_str()])
+        let run = self.adb.run(serial, ["install", "-r", "-t", apk.as_str()]);
+        let result = if self.cfg.auto_accept_install_prompts {
+            install_prompt::while_installing(
+                run,
+                self.adb,
+                serial,
+                pkg,
+                &self.cfg.install_prompt_buttons(),
+                self.prompt_poll,
+            )
             .await
-        {
+        } else {
+            run.await
+        };
+        let out = match result {
             Ok(o) => o,
             Err(e) if e.code == code::COMMAND_TIMED_OUT => {
                 return Err(ToolError::transport(
@@ -611,9 +701,10 @@ async fn read(path: &Path) -> Result<Vec<u8>> {
 }
 
 const OEM_HINT: &str = "The device blocked the install from adb. Xiaomi (MIUI/HyperOS): Developer options -> \
-     enable \"Install via USB\" (needs a Mi account; sometimes a SIM) and \"USB debugging (Security settings)\", \
-     then unlock the phone and tap Install on the prompt for each APK within ~10 s (\"always allow\" \
-     is reset when the helper is reinstalled; an untapped prompt fails as INSTALL_FAILED_USER_RESTRICTED). OPPO/realme/OnePlus (ColorOS): Developer options -> disable \
+     enable \"Install via USB\" (needs a Mi account; sometimes a SIM) and \"USB debugging (Security settings)\". \
+     Its per-install prompt is tapped automatically (android.auto_accept_install_prompts) when the phone is \
+     unlocked or has a PIN configured; otherwise tap Install within ~10 s (an untapped prompt fails as \
+     INSTALL_FAILED_USER_RESTRICTED). OPPO/realme/OnePlus (ColorOS): Developer options -> disable \
      \"Permission monitoring\" and enable \"Install via USB\". vivo: enable \"Install via USB\". Then call \
      start_session again.";
 
@@ -691,6 +782,7 @@ mod tests {
     use crate::error::ErrorKind;
     use crate::runner::Output;
     use crate::runner::fake::FakeRunner;
+    use crate::transport::install_prompt::fixtures;
     use std::sync::{Arc, Mutex};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -763,7 +855,7 @@ mod tests {
 
     async fn ensure(runner: &FakeRunner, cfg: &AndroidConfig) -> Result<Outcome> {
         let adb = Adb::new(Arc::new(runner.clone()), "adb");
-        Provisioner { adb: &adb, cfg }.ensure("emu-1").await
+        Provisioner::new(&adb, cfg).ensure("emu-1").await
     }
 
     fn installs(runner: &FakeRunner) -> Vec<String> {
@@ -1295,6 +1387,251 @@ mod tests {
         let adb = Adb::new(Arc::new(device(None, false, None)), "adb");
         let v = status(&adb, &AndroidConfig::default(), "emu-1").await;
         assert_eq!(v["installed"], serde_json::Value::Null);
+    }
+
+    /// A device that shows an install prompt during each `adb install` and
+    /// installs only if the prompt got tapped; otherwise the install fails
+    /// after `give_up` screen reads, like MIUI's untapped prompt.
+    /// `screen(pkg, n)` is the screen at the `n`th read while `pkg` installs.
+    #[derive(Default)]
+    struct Prompting {
+        installing: Option<&'static str>,
+        tapped: bool,
+        reads: usize,
+        idle_reads: usize,
+        taps: Vec<String>,
+        server: bool,
+        test: bool,
+        locked: bool,
+    }
+
+    type Screen = dyn Fn(&str, usize) -> String + Send + Sync;
+
+    fn prompting(
+        screen: impl Fn(&str, usize) -> String + Send + Sync + 'static,
+        give_up: usize,
+        locked: bool,
+    ) -> (FakeRunner, Arc<Mutex<Prompting>>) {
+        let st = Arc::new(Mutex::new(Prompting {
+            locked,
+            ..Default::default()
+        }));
+        let screen: Arc<Screen> = Arc::new(screen);
+        let (s1, s2) = (st.clone(), st.clone());
+        let runner = FakeRunner::new(move |c| {
+            let a = c.args.join(" ");
+            let mut s = s1.lock().unwrap();
+            Ok(if a.contains("uiautomator dump") {
+                match s.installing {
+                    Some(pkg) => {
+                        s.reads += 1;
+                        Output::ok(screen(pkg, s.reads))
+                    }
+                    None => {
+                        s.idle_reads += 1;
+                        Output::ok(fixtures::NO_DIALOG)
+                    }
+                }
+            } else if a.contains("input tap") {
+                s.taps.push(a.rsplitn(3, ' ').take(2).collect::<Vec<_>>().join(","));
+                if s.installing.is_some() {
+                    s.tapped = true;
+                }
+                Output::ok("")
+            } else if a.contains("dumpsys window") {
+                Output::ok(format!("isKeyguardShowing={}\n", s.locked))
+            } else if a.contains("KEYCODE_ENTER") {
+                s.locked = false;
+                Output::ok("")
+            } else if a.contains("dumpsys package") {
+                Output::ok(if s.server { dumpsys("9.9.9") } else { String::new() })
+            } else if a.contains("pm list packages") {
+                Output::ok(if s.test {
+                    format!("package:{UIA2_TEST_PKG}\n")
+                } else {
+                    String::new()
+                })
+            } else if a.contains(" install ") {
+                let (pkg, tapped) = (s.installing.take(), std::mem::take(&mut s.tapped));
+                s.reads = 0;
+                if !tapped {
+                    return Ok(Output::fail(
+                        1,
+                        "adb: failed to install x.apk: Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]",
+                    ));
+                }
+                if pkg == Some(UIA2_TEST_PKG) {
+                    s.test = true;
+                } else {
+                    s.server = true;
+                }
+                Output::ok("Performing Streamed Install\nSuccess\n")
+            } else {
+                Output::ok("")
+            })
+        })
+        .hold_while(move |c| {
+            let a = c.args.join(" ");
+            if !a.contains(" install ") {
+                return false;
+            }
+            let mut s = s2.lock().unwrap();
+            if s.installing.is_none() {
+                s.installing = Some(if a.contains("androidTest") {
+                    UIA2_TEST_PKG
+                } else {
+                    UIA2_SERVER_PKG
+                });
+            }
+            !s.tapped && s.reads < give_up
+        });
+        (runner, st)
+    }
+
+    async fn ensure_prompting(
+        runner: &FakeRunner,
+        cfg: &AndroidConfig,
+        pin: Option<&str>,
+    ) -> Result<Outcome> {
+        let adb = Adb::new(Arc::new(runner.clone()), "adb");
+        Provisioner {
+            pin: pin.map(|p| Pin::new(p).unwrap()),
+            unlock_step_delay: Duration::ZERO,
+            prompt_poll: Duration::from_millis(1),
+            ..Provisioner::new(&adb, cfg)
+        }
+        .ensure("emu-1")
+        .await
+    }
+
+    /// The real MIUI dialog for whichever package is being installed.
+    fn miui(pkg: &str, _: usize) -> String {
+        if pkg == UIA2_TEST_PKG {
+            fixtures::MIUI_TEST.to_string()
+        } else {
+            fixtures::MIUI_SERVER.to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn miui_prompt_naming_our_helper_is_accepted_and_polling_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cached_cfg(dir.path());
+        let (r, st) = prompting(miui, 50, false);
+        let o = ensure_prompting(&r, &cfg, None).await.unwrap();
+        assert!(o.installed);
+        // Center of Install [99,2033][523,2171], once per package.
+        assert_eq!(st.lock().unwrap().taps, ["2102,311", "2102,311"]);
+        // No screen read once the installs returned.
+        let lines = r.lines();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(r.lines().len(), lines.len(), "nothing polls afterwards");
+        assert_eq!(st.lock().unwrap().idle_reads, 0);
+    }
+
+    #[tokio::test]
+    async fn dialog_for_another_app_is_never_tapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cached_cfg(dir.path());
+        let other =
+            |_: &str, _: usize| fixtures::MIUI_SERVER.replace(UIA2_SERVER_PKG, "com.example.other");
+        let (r, st) = prompting(other, 5, false);
+        let e = ensure_prompting(&r, &cfg, None).await.unwrap_err();
+        assert!(e.message.contains("INSTALL_FAILED_USER_RESTRICTED"));
+        assert!(st.lock().unwrap().taps.is_empty());
+        // The other helper package's dialog is not ours either.
+        let swapped = |pkg: &str, n: usize| {
+            let other = if pkg == UIA2_TEST_PKG {
+                UIA2_SERVER_PKG
+            } else {
+                UIA2_TEST_PKG
+            };
+            miui(other, n)
+        };
+        let (r, st) = prompting(swapped, 5, false);
+        assert!(ensure_prompting(&r, &cfg, None).await.is_err());
+        assert!(st.lock().unwrap().taps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_dialog_no_tap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, st) = prompting(|_: &str, _: usize| fixtures::NO_DIALOG.into(), 5, false);
+        assert!(
+            ensure_prompting(&r, &cached_cfg(dir.path()), None)
+                .await
+                .is_err()
+        );
+        assert!(st.lock().unwrap().taps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn countdown_button_is_tapped_only_once_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let counting = |pkg: &str, n: usize| {
+            if n < 4 {
+                fixtures::disabled_install(&miui(pkg, n))
+            } else {
+                miui(pkg, n)
+            }
+        };
+        let (r, st) = prompting(counting, 50, false);
+        ensure_prompting(&r, &cached_cfg(dir.path()), None)
+            .await
+            .unwrap();
+        assert_eq!(st.lock().unwrap().taps.len(), 2);
+        // The first tap comes after the 4th read (3 disabled ones before).
+        let lines = r.lines();
+        let first_tap = lines.iter().position(|l| l.contains("input tap")).unwrap();
+        let reads = lines[..first_tap]
+            .iter()
+            .filter(|l| l.contains("uiautomator dump"))
+            .count();
+        assert_eq!(reads, 4, "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn auto_accept_off_never_reads_or_touches_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AndroidConfig {
+            auto_accept_install_prompts: false,
+            ..cached_cfg(dir.path())
+        };
+        let (r, st) = prompting(miui, 3, true);
+        // Nothing reads the screen, so the fake gives up only by timing out:
+        // make the hold release by itself.
+        let r = r.hold_while(|_| false);
+        assert!(ensure_prompting(&r, &cfg, Some("1234")).await.is_err());
+        assert!(st.lock().unwrap().taps.is_empty());
+        assert!(!r.lines().iter().any(|l| l.contains("uiautomator dump")
+            || l.contains(" input ")
+            || l.contains("dumpsys window")));
+    }
+
+    #[tokio::test]
+    async fn locked_device_is_unlocked_with_its_pin_before_installing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cached_cfg(dir.path());
+        let (r, st) = prompting(miui, 50, true);
+        ensure_prompting(&r, &cfg, Some("1234")).await.unwrap();
+        assert!(!st.lock().unwrap().locked);
+        let lines = r.lines();
+        let enter = lines
+            .iter()
+            .position(|l| l.contains("KEYCODE_ENTER"))
+            .unwrap();
+        let first_install = lines.iter().position(|l| l.contains(" install ")).unwrap();
+        assert!(enter < first_install, "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("1234")), "PIN not in argv");
+
+        // No PIN: the install goes ahead and fails as before, with a hint.
+        let (r, st) = prompting(miui, 3, true);
+        // Locked: the prompt never shows, so nothing to tap.
+        let r = r.hold_while(|_| false);
+        let e = ensure_prompting(&r, &cfg, None).await.unwrap_err();
+        assert_eq!(e.code, code::HELPER_INSTALL_FAILED);
+        assert!(e.hint.unwrap().contains("no PIN"));
+        assert!(st.lock().unwrap().locked);
     }
 
     #[test]
