@@ -96,7 +96,8 @@ fn ios_simulator_end_to_end() {
         json!({}),
         |a| (a["bundleId"] != AUT).then_some(()),
     );
-    c.ok("launch_app", json!({"app_id": AUT}));
+    let l = c.ok("launch_app", json!({"app_id": AUT}));
+    assert_eq!(l["locked"], false, "simulators are never locked: {l}");
     c.poll(
         "Settings in the foreground",
         UI_TIMEOUT,
@@ -148,6 +149,17 @@ fn ios_simulator_end_to_end() {
     c.ok("launch_app", json!({"app_id": AUT}));
 
     step(c, "find_elements / tap -> General");
+    let general = c.find_one("accessibility_id", "General", UI_TIMEOUT);
+    assert!(
+        general["label"] == "General" || general["identifier"] == "General",
+        "{general}"
+    );
+    assert!(general["class"].is_string(), "{general}");
+    let pre = c.ok(
+        "find_elements",
+        json!({"by": "accessibility_id", "value": "genera", "match": "prefix", "ignore_case": true}),
+    );
+    assert!(pre["count"].as_u64().unwrap_or(0) >= 1, "{pre}");
     let general = c.find_one("accessibility_id", "General", UI_TIMEOUT);
     c.ok("tap", json!({"element_id": general["id"]}));
     c.wait_tree(&["label=\"About\""], UI_TIMEOUT);

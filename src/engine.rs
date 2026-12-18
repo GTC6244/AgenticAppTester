@@ -5,7 +5,7 @@
 //! Devices and host ports are also leased across server processes (see
 //! [`crate::lease`]), so concurrent agents never share a device or port.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,17 +14,18 @@ use serde_json::{Value, json};
 use crate::config::Config;
 use crate::driver::android::AndroidUiA2Driver;
 use crate::driver::ios::IosWdaDriver;
-use crate::driver::{DeviceDriver, Locator, Platform, Target};
+use crate::driver::{DeviceDriver, Locator, Platform, Rect, Target, TextMatch};
 use crate::error::{Result, ToolError, code};
 use crate::flutter::discovery::{self, VmUri};
 use crate::flutter::{self as fl, FlutterContext, Forward, Mode};
+use crate::idle::Settle;
 use crate::lease::{DeviceLease, Leases};
 use crate::runner::{Cmd, CommandRunner};
 use crate::transport::adb::Adb;
 use crate::transport::ports::{PortAllocator, PortProbe, os_probe};
 use crate::transport::provision;
 use crate::transport::{AndroidTransport, HelperProcesses, IosTransport};
-use crate::uitree;
+use crate::uitree::{self, Filter, Node};
 use crate::unlock::adb::AdbPinUnlocker;
 use crate::unlock::esp32::Esp32PinUnlocker;
 use crate::unlock::{Pin, PinUnlocker};
@@ -71,6 +72,12 @@ pub struct Engine {
     /// Helper processes per device; outlive sessions (helper lifecycle is
     /// separate from the AUT/session lifecycle).
     helpers: Mutex<HashMap<String, HelperProcesses>>,
+    /// Devices whose `auto_unlock_on_start` attempt failed: no further PIN is
+    /// typed automatically until the device is seen unlocked or
+    /// `unlock_device` succeeds. (iOS also has the persisted guard in
+    /// `crate::unlock::guard`; Android has no other guard against retyping a
+    /// wrong configured PIN on every launch.)
+    auto_unlock_failed: Mutex<HashSet<String>>,
     /// WebDriverAgent provisioner (`[ios.wda]`), if enabled.
     wda: Option<Arc<dyn WdaProvisioner>>,
     pub poll: Duration,
@@ -127,6 +134,7 @@ impl Engine {
             runner,
             sessions: Mutex::new(HashMap::new()),
             helpers: Mutex::new(HashMap::new()),
+            auto_unlock_failed: Mutex::new(HashSet::new()),
             poll: Duration::from_millis(500),
             forward_grace: Duration::from_secs(3),
             tree_retry_delay: Duration::from_millis(1500),
@@ -450,6 +458,7 @@ impl Engine {
             adb: self.adb.clone(),
             serial: serial.to_string(),
             step_delay: self.unlock_delay(self.cfg.android.unlock_step_delay_ms),
+            verify_timeout: self.unlock_delay(self.cfg.android.unlock_verify_timeout_ms),
         }
     }
 
@@ -578,6 +587,9 @@ impl Engine {
             unlocker,
             flutter: FlutterContext::new(self.cfg.flutter.clone()),
         });
+        // Before the app launches: a locked phone is reported (or, opted in,
+        // unlocked) so the agent does not read the lock screen as the app.
+        let lock = self.lock_check(&device, &session.unlocker).await;
         // On an iOS device the VM service URI is only printed at launch, so
         // the syslog is read while the app starts.
         let (started, captured) = tokio::join!(
@@ -595,7 +607,11 @@ impl Engine {
         };
         self.detect_flutter(&session, app_id.clone(), app_id.is_some(), captured)
             .await;
-        let flutter = session.flutter.status().await;
+        let flutter = if app_id.is_some() {
+            session.flutter.report().await
+        } else {
+            start_flutter_block(session.flutter.status().await)
+        };
         self.sessions().insert(device.clone(), session);
         if let Some(l) = self.device_leases().get_mut(&device)
             && let Err(e) = l.update(|r| {
@@ -606,14 +622,106 @@ impl Engine {
         {
             tracing::warn!(error = %e, "updating device lease record failed");
         }
-        Ok(json!({
+        let mut v = json!({
             "device": device,
             "platform": platform,
             "host_port": host_port,
             "session_id": session_id,
             "app_id": app_id,
-            "flutter": flutter,
-        }))
+        });
+        lock.merge_into(&mut v, &device, None);
+        v["flutter"] = flutter;
+        Ok(v)
+    }
+
+    /// Reads the lock state; with `auto_unlock_on_start` and a PIN configured
+    /// for the device, unlocks a locked one. Never fails: an unreadable state
+    /// is `locked: null`.
+    async fn lock_check(&self, device: &str, u: &Arc<dyn PinUnlocker>) -> LockState {
+        let locked = match u.is_locked().await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::debug!(error = %e, "lock state unavailable");
+                return LockState::default();
+            }
+        };
+        if !locked {
+            self.auto_unlock_ok(device);
+            return LockState {
+                locked: Some(false),
+                ..Default::default()
+            };
+        }
+        let dev = self.cfg.device(device);
+        let pin = match (dev.auto_unlock_on_start, dev.pin) {
+            (true, Some(p)) => p,
+            _ => {
+                return LockState {
+                    locked: Some(true),
+                    ..Default::default()
+                };
+            }
+        };
+        if self.auto_unlock_paused(device) {
+            return LockState {
+                locked: Some(true),
+                auto_unlocked: false,
+                error: Some(
+                    ToolError::app(
+                        code::UNLOCK_FAILED,
+                        "automatic unlock is paused: an earlier auto_unlock_on_start attempt on this \
+                         device failed, so the configured PIN is not typed again automatically",
+                    )
+                    .with_hint(
+                        "Check the PIN and the screen (screenshot), then call unlock_device; automatic \
+                         unlocking resumes once the device has been seen unlocked.",
+                    ),
+                ),
+            };
+        }
+        let r = match Pin::new(pin) {
+            Ok(pin) => u.unlock(&pin).await,
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(o) => {
+                if o.locked_after == Some(false) {
+                    self.auto_unlock_ok(device);
+                }
+                LockState {
+                    // Unknown after typing: not claimed as unlocked.
+                    locked: o.locked_after,
+                    auto_unlocked: o.locked_after == Some(false),
+                    error: None,
+                }
+            }
+            Err(e) => {
+                self.auto_unlock_failed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(device.to_string());
+                LockState {
+                    locked: Some(true),
+                    auto_unlocked: false,
+                    error: Some(e),
+                }
+            }
+        }
+    }
+
+    /// The device was seen unlocked: automatic unlocking may type again.
+    fn auto_unlock_ok(&self, device: &str) {
+        self.auto_unlock_failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(device);
+    }
+
+    fn auto_unlock_paused(&self, device: &str) -> bool {
+        self.auto_unlock_failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(device)
     }
 
     // ---- Flutter VM service ------------------------------------------------
@@ -1104,7 +1212,7 @@ impl Engine {
         &self,
         device: Option<&str>,
         raw: bool,
-        filter: Option<(Locator, String)>,
+        filter: Option<Filter>,
         source: UiSource,
     ) -> Result<Value> {
         let s = self.session(device)?;
@@ -1130,7 +1238,7 @@ impl Engine {
             }
             fallback_note = Some(format!(
                 "\n(flutter source unavailable: {}. Showing the native semantics tree.)",
-                s.flutter.reason().await
+                s.flutter.note().await
             ));
         }
         let mut xml = s.driver.source().await?;
@@ -1147,8 +1255,8 @@ impl Engine {
             nodes = uitree::parse(&xml)?;
             retried = true;
         }
-        if let Some((by, value)) = filter {
-            let hits = uitree::find(&nodes, by, &value);
+        if let Some(f) = filter {
+            let hits = uitree::filter(&nodes, &f);
             return Ok(json!({"matches": hits.len(), "nodes": hits}));
         }
         let mut out = uitree::render(&nodes);
@@ -1166,56 +1274,179 @@ impl Engine {
         Ok(Value::String(out))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn find_elements(
         &self,
         device: Option<&str>,
         by: Locator,
         value: &str,
+        m: TextMatch,
         describe: bool,
         limit: usize,
     ) -> Result<Value> {
+        if !m.is_exact()
+            && !matches!(
+                by,
+                Locator::Text | Locator::AccessibilityId | Locator::FlutterText
+            )
+        {
+            return Err(ToolError::invalid(
+                "match / ignore_case apply to by: text and accessibility_id only",
+            )
+            .with_hint("Use by: text (text or label) or accessibility_id (label) with match: prefix / contains."));
+        }
         let s = self.session(device)?;
         s.flutter.auto_wait().await;
         let mut fallback = None;
         let by = match by.flutter() {
+            Some(_) if !m.is_exact() && s.flutter.connected().await => {
+                return Err(ToolError::invalid(
+                    "flutter_text matches the widget text exactly; match / ignore_case apply to the native tree",
+                )
+                .with_hint("Use by: text with match: prefix / contains (native semantics), or the exact flutter_text."));
+            }
             Some(f) if s.flutter.connected().await => {
                 return s.flutter.find(f, value, limit).await;
             }
-            Some(_) => {
-                let reason = s.flutter.reason().await;
-                match by.native_fallback() {
-                    Some(native) => {
-                        fallback =
-                            Some(json!({"source": "native", "locator": native, "reason": reason}));
-                        native
-                    }
-                    None => {
-                        return Err(ToolError::app(
-                            code::UNSUPPORTED,
-                            format!("flutter_type needs the Flutter VM service: {reason}"),
-                        )
-                        .with_hint("Use class / text / id against the native tree."));
-                    }
+            Some(_) => match by.native_fallback() {
+                Some(native) => {
+                    fallback = Some(
+                        json!({"source": "native", "locator": native, "reason": s.flutter.note().await}),
+                    );
+                    native
                 }
-            }
+                None => {
+                    let reason = s.flutter.reason().await;
+                    return Err(ToolError::app(
+                        code::UNSUPPORTED,
+                        format!("flutter_type needs the Flutter VM service: {reason}"),
+                    )
+                    .with_hint("Use class / text / id against the native tree."));
+                }
+            },
             None => by,
         };
-        let ids = s.driver.find_elements(by, value).await?;
+        let ids = s.driver.find_elements(by, value, m).await?;
+        let relaxable = matches!(by, Locator::Text | Locator::AccessibilityId);
+        // One page source serves every element description and the hint.
+        let nodes = if (describe && !ids.is_empty()) || (ids.is_empty() && relaxable) {
+            match s.driver.source().await {
+                Ok(xml) => uitree::parse_all(&xml).ok(),
+                Err(e) => {
+                    tracing::debug!(error = %e, "page source for element details failed");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut elements = Vec::new();
         for id in ids.iter().take(limit) {
             if describe {
                 let text = s.driver.element_text(id).await.ok();
                 let rect = s.driver.element_rect(id).await.ok();
-                elements.push(json!({"id": id, "text": text, "rect": rect}));
+                let details = self
+                    .element_details(
+                        &s,
+                        id,
+                        rect.as_ref(),
+                        text.as_deref(),
+                        nodes.as_deref(),
+                        Some((by, value, m)),
+                    )
+                    .await;
+                let mut e = json!({"id": id, "text": text, "rect": rect});
+                merge(&mut e, details);
+                elements.push(e);
             } else {
                 elements.push(json!({"id": id}));
             }
         }
         let mut v = json!({"count": ids.len(), "elements": elements});
+        if ids.is_empty()
+            && relaxable
+            && let Some(nodes) = &nodes
+            && let Some((suggestion, hint)) = relaxed_hint(nodes, s.platform, by, value, m)
+        {
+            v["hint"] = json!(hint);
+            v["suggestion"] = suggestion;
+        }
         if let Some(f) = fallback {
             v["fallback"] = f;
         }
         Ok(v)
+    }
+
+    /// Label, identifier, class and state flags of a native element: from
+    /// the page source node at its rect when that is unambiguous, else read
+    /// as attributes.
+    async fn element_details(
+        &self,
+        s: &Session,
+        id: &str,
+        rect: Option<&Rect>,
+        text: Option<&str>,
+        nodes: Option<&[Node]>,
+        locator: Option<(Locator, &str, TextMatch)>,
+    ) -> Value {
+        if let (Some(nodes), Some(r)) = (nodes, rect)
+            && let Some(n) = uitree::lookup(nodes, rect_key(r), text, locator)
+        {
+            return n.summary();
+        }
+        self.element_attributes(s, id).await
+    }
+
+    /// [`element_details`](Self::element_details) read attribute by attribute.
+    async fn element_attributes(&self, s: &Session, id: &str) -> Value {
+        let (label, ident, class, flags): (&str, &str, &str, &[&str]) = match s.platform {
+            Platform::Android => (
+                "content-desc",
+                "resource-id",
+                "class",
+                &["clickable", "checked", "selected", "focused"],
+            ),
+            Platform::Ios => ("label", "name", "type", &["selected"]),
+        };
+        let attr = |name: &'static str| {
+            let d = s.driver.clone();
+            let id = id.to_string();
+            async move { d.element_attribute(&id, name).await.ok() }
+        };
+        let text = |v: Option<Value>| {
+            v.and_then(|v| v.as_str().map(str::to_string))
+                .filter(|v| !v.trim().is_empty())
+        };
+        let truthy = |v: &Option<Value>| {
+            matches!(v, Some(Value::Bool(true)))
+                || v.as_ref().and_then(Value::as_str) == Some("true")
+        };
+        let mut out = serde_json::Map::new();
+        if let Some(c) = text(attr(class).await) {
+            out.insert("class".into(), json!(c));
+        }
+        let label = text(attr(label).await);
+        let ident = text(attr(ident).await).filter(|i| Some(i) != label.as_ref());
+        if let Some(l) = label {
+            out.insert("label".into(), json!(l));
+        }
+        if let Some(i) = ident {
+            out.insert("identifier".into(), json!(i));
+        }
+        let mut set = Vec::new();
+        for f in flags {
+            if truthy(&attr(f).await) {
+                set.push(*f);
+            }
+        }
+        let enabled = attr("enabled").await;
+        if enabled.is_some() && !truthy(&enabled) {
+            set.push("disabled");
+        }
+        if !set.is_empty() {
+            out.insert("flags".into(), json!(set));
+        }
+        Value::Object(out)
     }
 
     pub async fn get_element(
@@ -1235,11 +1466,21 @@ impl Engine {
         s.flutter.auto_wait().await;
         let text = s.driver.element_text(id).await?;
         let rect = s.driver.element_rect(id).await?;
+        let nodes = match s.driver.source().await {
+            Ok(xml) => uitree::parse_all(&xml).ok(),
+            Err(_) => None,
+        };
+        let details = self
+            .element_details(&s, id, Some(&rect), Some(&text), nodes.as_deref(), None)
+            .await;
         let mut attrs = serde_json::Map::new();
         for a in attributes {
             attrs.insert(a.clone(), s.driver.element_attribute(id, a).await?);
         }
-        Ok(json!({"id": id, "text": text, "rect": rect, "attributes": attrs}))
+        let mut v = json!({"id": id, "text": text, "rect": rect});
+        merge(&mut v, details);
+        v["attributes"] = Value::Object(attrs);
+        Ok(v)
     }
 
     /// Resolves a `flutter:` element target to a coordinate (Tier 1 actions
@@ -1324,15 +1565,18 @@ impl Engine {
 
     pub async fn launch_app(&self, device: Option<&str>, app: &str) -> Result<Value> {
         let s = self.session(device)?;
+        let lock = self.lock_check(&s.device, &s.unlocker).await;
         let (launched, captured) =
             tokio::join!(s.driver.launch_app(app), self.launch_capture(&s, true));
         launched?;
-        if !self.cfg.flutter.enabled {
-            return Ok(json!("ok"));
+        let mut v = json!({"launched": app});
+        lock.merge_into(&mut v, &s.device, Some(app));
+        if self.cfg.flutter.enabled {
+            self.detect_flutter(&s, Some(app.to_string()), true, captured)
+                .await;
+            v["flutter"] = s.flutter.report().await;
         }
-        self.detect_flutter(&s, Some(app.to_string()), true, captured)
-            .await;
-        Ok(json!({"launched": app, "flutter": s.flutter.status().await}))
+        Ok(v)
     }
 
     pub async fn terminate_app(&self, device: Option<&str>, app: &str) -> Result<Value> {
@@ -1371,7 +1615,7 @@ impl Engine {
             self.detect_flutter(&s, Some(fg), false, None).await;
         }
         if v.is_object() {
-            v["flutter"] = s.flutter.status().await;
+            v["flutter"] = s.flutter.report().await;
         }
         Ok(v)
     }
@@ -1383,8 +1627,10 @@ impl Engine {
     }
 
     /// Waits until the UI settles: no `Flutter.Frame` for `quiet` when the
-    /// VM service is connected, else two identical native page sources
-    /// `quiet` apart.
+    /// VM service is connected, else the native page source unchanged across
+    /// `flutter.native_idle_samples` samples spanning at least
+    /// `quiet` when given, else `max(flutter.idle_quiet_ms,
+    /// flutter.native_idle_min_quiet_ms)` (see [`Settle`]).
     pub async fn wait_for_idle(
         &self,
         device: Option<&str>,
@@ -1392,33 +1638,52 @@ impl Engine {
         timeout: Option<u64>,
     ) -> Result<Value> {
         let s = self.session(device)?;
+        let explicit_quiet = quiet.map(Duration::from_millis);
         let quiet = Duration::from_millis(quiet.unwrap_or(self.cfg.flutter.idle_quiet_ms));
         let timeout = Duration::from_millis(timeout.unwrap_or(self.cfg.flutter.idle_timeout_ms));
         if let Some(v) = s.flutter.wait_for_idle(quiet, timeout).await? {
             return Ok(v);
         }
+        // An explicit quiet_ms is honoured as given (the agent chose its
+        // latency); the minimum only raises the configured default.
+        let window = explicit_quiet.unwrap_or_else(|| {
+            quiet.max(Duration::from_millis(
+                self.cfg.flutter.native_idle_min_quiet_ms,
+            ))
+        });
+        let mut settle = Settle::new(self.cfg.flutter.native_idle_samples, window);
         let start = std::time::Instant::now();
-        let mut prev = s.driver.source().await?;
-        let mut polls = 0u64;
+        let mut samples = 0u64;
         loop {
-            if start.elapsed() >= timeout {
-                return Ok(
-                    json!({"idle": false, "source": "native_tree_settle", "polls": polls,
-                    "waited_ms": start.elapsed().as_millis() as u64,
-                    "reason": s.flutter.reason().await}),
-                );
+            let xml = s.driver.source().await?;
+            samples += 1;
+            let empty = uitree::parse(&xml)
+                .map(|n| uitree::looks_empty(&n))
+                .unwrap_or(false);
+            let at = start.elapsed();
+            let idle = settle.push(xml, empty, at);
+            if idle || at >= timeout {
+                let mut v = json!({
+                    "idle": idle,
+                    "source": "native_tree_settle",
+                    "samples": samples,
+                    "stable_samples": settle.stable(),
+                    "stable_ms": settle.stable_for(at).as_millis() as u64,
+                    "waited_ms": at.as_millis() as u64,
+                    // Re-reads after the first sample (the field before
+                    // the multi-sample settle).
+                    "polls": samples.saturating_sub(1),
+                    "reason": s.flutter.note().await,
+                });
+                if settle.empty() {
+                    v["note"] = json!(
+                        "the tree is (nearly) empty: a launch / splash screen, or a screen without \
+                         accessibility semantics (it must hold still 3x longer to count as idle)"
+                    );
+                }
+                return Ok(v);
             }
-            tokio::time::sleep(quiet).await;
-            let cur = s.driver.source().await?;
-            polls += 1;
-            if cur == prev {
-                return Ok(
-                    json!({"idle": true, "source": "native_tree_settle", "polls": polls,
-                    "waited_ms": start.elapsed().as_millis() as u64,
-                    "reason": s.flutter.reason().await}),
-                );
-            }
-            prev = cur;
+            tokio::time::sleep(settle.interval().min(timeout - at)).await;
         }
     }
 
@@ -1462,8 +1727,136 @@ impl Engine {
         // On iOS the unlocker goes through the device's failed-attempt guard
         // (`crate::unlock::guard`), shared with the automatic launch unlock.
         let outcome = u.unlock(&pin).await?;
+        if outcome.locked_after == Some(false) {
+            self.auto_unlock_ok(&device);
+        }
         Ok(json!({"device": device, "outcome": outcome}))
     }
+}
+
+/// Lock state found by `start_session` / `launch_app`.
+#[derive(Debug, Default)]
+struct LockState {
+    /// `None`: could not be read.
+    locked: Option<bool>,
+    /// Unlocked through `auto_unlock_on_start`.
+    auto_unlocked: bool,
+    /// The automatic unlock failed.
+    error: Option<ToolError>,
+}
+
+impl LockState {
+    /// Adds `locked` (and a hint / warning when locked) to a response.
+    /// `launched`: the app `launch_app` started.
+    fn merge_into(&self, v: &mut Value, device: &str, launched: Option<&str>) {
+        v["locked"] = json!(self.locked);
+        if self.auto_unlocked {
+            v["auto_unlocked"] = json!(true);
+        }
+        if let Some(e) = &self.error {
+            v["auto_unlock_error"] = json!(e);
+        }
+        if self.locked != Some(true) {
+            return;
+        }
+        let what = match launched {
+            Some(app) => format!("{app} started behind the lock screen, so"),
+            None => "the device is locked, so".into(),
+        };
+        let msg = format!(
+            "{what} get_ui_tree / find_elements see the lock screen, not the app. Call unlock_device \
+             (configured PIN, or pass pin){}. To unlock automatically, set auto_unlock_on_start = true \
+             and pin under [devices.\"{device}\"] in the config.",
+            if launched.is_some() {
+                " and launch_app again"
+            } else {
+                ""
+            }
+        );
+        v[if launched.is_some() {
+            "warning"
+        } else {
+            "lock_hint"
+        }] = json!(msg);
+    }
+}
+
+/// `start_session`'s `flutter` block when no `app_id` was given: detection
+/// ran on whatever app was in the foreground, so a fallback is reported
+/// compactly and labelled, without hints meant for an app under test.
+fn start_flutter_block(mut status: Value) -> Value {
+    let scope = "foreground app at session start (no app_id given)";
+    if status["available"] == json!(true) {
+        status["scope"] = json!(scope);
+        return status;
+    }
+    json!({
+        "available": false,
+        "scope": scope,
+        "foreground_app": status["app"],
+        "mode": status["mode"],
+        "note": "Flutter is detected for the app under test when launch_app (or start_session with \
+                 app_id) starts it.",
+    })
+}
+
+/// Copies the fields of object `extra` into object `v`.
+fn merge(v: &mut Value, extra: Value) {
+    if let (Some(v), Value::Object(extra)) = (v.as_object_mut(), extra) {
+        v.extend(extra);
+    }
+}
+
+/// A helper rect as the `[x, y, w, h]` key of page source nodes.
+fn rect_key(r: &Rect) -> [i64; 4] {
+    [r.x, r.y, r.width, r.height].map(|f| f.round() as i64)
+}
+
+/// When `by`/`value` under `m` found nothing: the least relaxed match mode
+/// that finds something in `nodes`, as `(suggestion, hint)`.
+///
+/// Mirrors the driver locators, so the suggested retry finds the same nodes:
+/// on Android `accessibility_id` is content-desc only (the local
+/// `get_ui_tree` filter also accepts the resource-id).
+fn relaxed_hint(
+    nodes: &[Node],
+    platform: Platform,
+    by: Locator,
+    value: &str,
+    m: TextMatch,
+) -> Option<(Value, String)> {
+    m.relaxations().into_iter().find_map(|r| {
+        let mut hits = uitree::find(nodes, by, value, r);
+        if platform == Platform::Android && by == Locator::AccessibilityId {
+            hits.retain(|n| n.label.as_deref().is_some_and(|l| r.matches(l, value)));
+        }
+        let first = hits.first()?;
+        let examples: Vec<&str> = hits.iter().filter_map(|n| n.display()).take(3).collect();
+        let mode = serde_json::to_value(r.mode).unwrap_or_default();
+        let mut args = format!("match: {}", mode.as_str().unwrap_or_default());
+        if r.ignore_case {
+            args.push_str(", ignore_case: true");
+        }
+        let hint = format!(
+            "0 matches where the {} {} {value:?}; {} element{} {} it (e.g. {:?}): retry with {args}.",
+            match by {
+                Locator::AccessibilityId => "label",
+                _ => "text / label",
+            },
+            m.describe(),
+            hits.len(),
+            if hits.len() == 1 { "" } else { "s" },
+            r.describe(),
+            first.display().unwrap_or_default(),
+        );
+        let suggestion = json!({
+            "match": mode,
+            "ignore_case": r.ignore_case,
+            "count": hits.len(),
+            "examples": examples,
+        });
+        Some((suggestion, hint))
+    })
 }
 
 /// Parses UDIDs from `idevice_id -l` (one per line) or go-ios `ios list` JSON.
@@ -1496,6 +1889,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.lease.state_dir = Some(crate::lease::tests::temp_dir());
         cfg.flutter.discovery_timeout_ms = 300;
+        cfg.flutter.native_idle_min_quiet_ms = 0;
         // These tests cover the unprovisioned WDA paths (see crate::wda).
         cfg.ios.wda.provisioner = crate::config::WdaBackend::None;
         cfg.ios.wda.cache_dir = Some(crate::lease::tests::temp_dir());
@@ -1641,7 +2035,11 @@ mod tests {
             .get_ui_tree(
                 Some("emu-1"),
                 false,
-                Some((Locator::Id, "title".into())),
+                Some(Filter::Locator(
+                    Locator::Id,
+                    "title".into(),
+                    TextMatch::EXACT,
+                )),
                 UiSource::Native,
             )
             .await
@@ -1974,7 +2372,14 @@ mod tests {
 
         // Find by key, tap through the native driver at the rect's center.
         let f = e
-            .find_elements(None, Locator::FlutterKey, "increment", true, 20)
+            .find_elements(
+                None,
+                Locator::FlutterKey,
+                "increment",
+                TextMatch::EXACT,
+                true,
+                20,
+            )
             .await
             .unwrap();
         let id = f["elements"][0]["id"].as_str().unwrap().to_string();
@@ -2187,15 +2592,33 @@ mod tests {
         let t = t.as_str().unwrap();
         assert!(t.contains("View label=\"Log in\" id=login"), "{t}");
         assert!(t.contains("flutter source unavailable"), "{t}");
+        // start_session gave the full reason; later responses are short.
+        assert!(t.contains("unavailable (release)"), "{t}");
+        assert!(!t.contains("printed no Dart VM service URI"), "{t}");
         let f = e
-            .find_elements(None, Locator::FlutterKey, "login", false, 5)
+            .find_elements(
+                None,
+                Locator::FlutterKey,
+                "login",
+                TextMatch::EXACT,
+                false,
+                5,
+            )
             .await
             .unwrap();
         assert_eq!(f["count"], 1);
         assert_eq!(f["fallback"]["source"], "native");
         assert_eq!(f["fallback"]["locator"], "id");
+        assert_eq!(f["fallback"]["reason"], "unavailable (release)");
         let err = e
-            .find_elements(None, Locator::FlutterType, "ElevatedButton", false, 5)
+            .find_elements(
+                None,
+                Locator::FlutterType,
+                "ElevatedButton",
+                TextMatch::EXACT,
+                false,
+                5,
+            )
             .await
             .unwrap_err();
         assert_eq!((err.is_transport(), err.code), (false, code::UNSUPPORTED));
@@ -2205,6 +2628,15 @@ mod tests {
             (w["idle"].clone(), w["source"].clone()),
             (json!(true), json!("native_tree_settle"))
         );
+        assert_eq!(w["reason"], "unavailable (release)");
+        assert!(w["polls"].as_u64().unwrap() >= 2, "{w}");
+        assert!(w["stable_samples"].as_u64().unwrap() >= 3, "{w}");
+        let a = e.get_active_app(None).await.unwrap();
+        // Still an object (clients read flutter.available), without the reason.
+        assert_eq!(a["flutter"]["available"], false, "{a}");
+        assert_eq!(a["flutter"]["mode"], "release", "{a}");
+        assert_eq!(a["flutter"]["summary"], "unavailable (release)", "{a}");
+        assert!(a["flutter"].get("capabilities").is_none(), "{a}");
     }
 
     #[tokio::test]
@@ -2455,16 +2887,17 @@ mod tests {
             )
             .await
             .unwrap();
+        // Without app_id the block only describes the foreground app at
+        // session start, compactly and labelled as such.
         let fl = &v["flutter"];
         assert_eq!(fl["available"], false);
-        assert_eq!(fl["app"], "ing.bettersign.BetterSign_Reference");
+        assert_eq!(fl["foreground_app"], "ing.bettersign.BetterSign_Reference");
         assert!(
-            fl["capabilities"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("launch_app"),
+            fl["scope"].as_str().unwrap().contains("session start"),
             "{fl}"
         );
+        assert!(fl["note"].as_str().unwrap().contains("launch_app"), "{fl}");
+        assert!(fl.get("capabilities").is_none(), "{fl}");
         assert!(
             !runner
                 .lines()
@@ -2472,6 +2905,554 @@ mod tests {
                 .any(|l| l.starts_with("idevicesyslog"))
         );
         e.end_session(None, false).await.unwrap();
+    }
+
+    /// adb for `emu-1` whose lock screen shows until a PIN is entered (Enter
+    /// after the PIN script); `pidof` finds nothing.
+    fn lock_runner() -> FakeRunner {
+        let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        FakeRunner::new(move |c| {
+            use std::sync::atomic::Ordering;
+            let has = |a: &str| c.args.iter().any(|x| x == a);
+            Ok(if c.args.first().map(String::as_str) == Some("devices") {
+                Output::ok("List of devices attached\nemu-1\tdevice model:Pixel\n")
+            } else if has("dumpsys") {
+                Output::ok(format!(
+                    "  mCurrentFocus=Window{{1 u0 com.android.settings/.Settings}}\n  isKeyguardShowing={}\n",
+                    !unlocked.load(Ordering::SeqCst)
+                ))
+            } else if has("KEYCODE_ENTER") {
+                unlocked.store(true, Ordering::SeqCst);
+                Output::ok("")
+            } else {
+                Output::ok("")
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn locked_device_is_reported_by_start_session_and_launch_app() {
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let runner = lock_runner();
+        let e = engine(runner.clone());
+        let v = e
+            .start_session(None, None, None, None, Some(server.address().port()), true)
+            .await
+            .unwrap();
+        assert_eq!(v["locked"], true, "{v}");
+        let hint = v["lock_hint"].as_str().unwrap();
+        assert!(hint.contains("unlock_device"), "{hint}");
+        assert!(hint.contains("auto_unlock_on_start"), "{hint}");
+        assert!(v.get("auto_unlocked").is_none(), "{v}");
+        // The flutter block describes Settings (the foreground app), labelled,
+        // with no "relaunch it" hint meant for an app under test.
+        let fl = &v["flutter"];
+        assert_eq!(fl["foreground_app"], "com.android.settings", "{fl}");
+        assert!(!fl.to_string().contains("relaunch"), "{fl}");
+
+        let l = e.launch_app(None, "com.example.app").await.unwrap();
+        assert_eq!(l["launched"], "com.example.app");
+        assert_eq!(l["locked"], true, "{l}");
+        assert!(
+            l["warning"]
+                .as_str()
+                .unwrap()
+                .contains("behind the lock screen"),
+            "{l}"
+        );
+        // No PIN was typed: the unlock is opt-in.
+        assert!(
+            !runner
+                .lines()
+                .iter()
+                .any(|l| l.contains("dismiss-keyguard"))
+        );
+        e.end_session(None, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_unlock_on_start_unlocks_with_the_configured_pin() {
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        let runner = lock_runner();
+        let mut cfg = test_cfg();
+        cfg.devices.insert(
+            "emu-1".into(),
+            crate::config::DeviceConfig {
+                pin: Some("2580".into()),
+                auto_unlock_on_start: true,
+                ..Default::default()
+            },
+        );
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| true));
+        e.poll = Duration::from_millis(5);
+        e.unlock_delay_override = Some(Duration::ZERO);
+        let v = e
+            .start_session(
+                None,
+                None,
+                None,
+                Some("com.example.app".into()),
+                Some(server.address().port()),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["locked"], false, "{v}");
+        assert_eq!(v["auto_unlocked"], true, "{v}");
+        assert!(v.get("lock_hint").is_none(), "{v}");
+        // Unlocked before the app was launched; the PIN is in no argv.
+        let lines = runner.lines();
+        let unlock = lines
+            .iter()
+            .position(|l| l.contains("dismiss-keyguard"))
+            .unwrap();
+        let launch = lines.iter().position(|l| l.contains("monkey")).unwrap();
+        assert!(unlock < launch, "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("2580")), "{lines:?}");
+        let l = e.launch_app(None, "com.example.app").await.unwrap();
+        assert_eq!(l["locked"], false, "{l}");
+        assert!(l.get("warning").is_none(), "{l}");
+        e.end_session(None, false).await.unwrap();
+    }
+
+    #[test]
+    fn android_accessibility_id_hints_ignore_resource_ids() {
+        let xml = r#"<hierarchy>
+  <android.view.View text="" content-desc="" resource-id="messages_tab" clickable="true" bounds="[0,0][10,10]" />
+  <android.view.View text="" content-desc="Inbox&#10;Tab 1 of 2" clickable="true" bounds="[0,10][10,20]" />
+</hierarchy>"#;
+        let nodes = uitree::parse_all(xml).unwrap();
+        let m = TextMatch::EXACT;
+        // The UiA2 helper's accessibility id is content-desc only: a match on
+        // the resource-id would suggest a retry that still finds nothing.
+        assert!(
+            relaxed_hint(
+                &nodes,
+                Platform::Android,
+                Locator::AccessibilityId,
+                "messages",
+                m
+            )
+            .is_none()
+        );
+        let (sug, hint) = relaxed_hint(
+            &nodes,
+            Platform::Android,
+            Locator::AccessibilityId,
+            "Inbox",
+            m,
+        )
+        .unwrap();
+        assert_eq!(sug["match"], "prefix", "{sug}");
+        assert!(hint.contains("match: prefix"), "{hint}");
+    }
+
+    #[tokio::test]
+    async fn native_wait_for_idle_honours_an_explicit_quiet_ms() {
+        let (mut e, _server) = tabs_session().await;
+        e.cfg.flutter.native_idle_min_quiet_ms = 60_000;
+        let start = std::time::Instant::now();
+        let w = e.wait_for_idle(None, Some(60), Some(5_000)).await.unwrap();
+        assert_eq!(w["idle"], true, "{w}");
+        assert!(w["samples"].as_u64().unwrap() >= 3, "{w}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{w}");
+        // Without quiet_ms the configured minimum applies (here: times out).
+        let w = e.wait_for_idle(None, None, Some(300)).await.unwrap();
+        assert_eq!(w["idle"], false, "{w}");
+    }
+
+    /// Scripted unlocker: `locked` is the state `is_locked` reports; each
+    /// `unlock` call is counted and returns `outcome`.
+    struct FakeUnlocker {
+        locked: std::sync::atomic::AtomicBool,
+        unlocks: std::sync::atomic::AtomicUsize,
+        outcome: std::result::Result<Option<bool>, ()>,
+    }
+
+    impl FakeUnlocker {
+        fn new(locked: bool, outcome: std::result::Result<Option<bool>, ()>) -> Arc<Self> {
+            Arc::new(Self {
+                locked: locked.into(),
+                unlocks: 0.into(),
+                outcome,
+            })
+        }
+        fn unlocks(&self) -> usize {
+            self.unlocks.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PinUnlocker for FakeUnlocker {
+        async fn is_locked(&self) -> Result<bool> {
+            Ok(self.locked.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        async fn lock(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn unlock(&self, _: &Pin) -> Result<crate::unlock::UnlockOutcome> {
+            self.unlocks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.outcome {
+                Ok(after) => Ok(crate::unlock::UnlockOutcome {
+                    was_locked: true,
+                    locked_after: after,
+                    mechanism: "fake",
+                }),
+                Err(()) => Err(ToolError::app(code::UNLOCK_FAILED, "still locked")),
+            }
+        }
+    }
+
+    fn auto_unlock_engine(auto: bool, pin: Option<&str>) -> Engine {
+        let mut cfg = test_cfg();
+        cfg.devices.insert(
+            "emu-1".into(),
+            crate::config::DeviceConfig {
+                pin: pin.map(str::to_string),
+                auto_unlock_on_start: auto,
+                ..Default::default()
+            },
+        );
+        Engine::with_probe(
+            cfg,
+            Arc::new(FakeRunner::new(|_| Ok(Output::ok("")))),
+            Arc::new(|_| true),
+        )
+    }
+
+    #[tokio::test]
+    async fn auto_unlock_never_types_into_an_unlocked_device_or_without_opt_in() {
+        // Unlocked: nothing is typed, even with auto_unlock_on_start.
+        let e = auto_unlock_engine(true, Some("2580"));
+        let u = FakeUnlocker::new(false, Ok(Some(false)));
+        let d: Arc<dyn PinUnlocker> = u.clone();
+        let l = e.lock_check("emu-1", &d).await;
+        assert_eq!(
+            (l.locked, l.auto_unlocked, u.unlocks()),
+            (Some(false), false, 0)
+        );
+        // Locked, but not opted in / no PIN: reported, nothing typed.
+        for e in [
+            auto_unlock_engine(false, Some("2580")),
+            auto_unlock_engine(true, None),
+        ] {
+            let u = FakeUnlocker::new(true, Ok(Some(false)));
+            let d: Arc<dyn PinUnlocker> = u.clone();
+            let l = e.lock_check("emu-1", &d).await;
+            assert_eq!((l.locked, u.unlocks()), (Some(true), 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_auto_unlock_is_not_retried_until_the_device_is_seen_unlocked() {
+        let e = auto_unlock_engine(true, Some("2580"));
+        let u = FakeUnlocker::new(true, Err(()));
+        let d: Arc<dyn PinUnlocker> = u.clone();
+        let l = e.lock_check("emu-1", &d).await;
+        assert_eq!((l.locked, u.unlocks()), (Some(true), 1));
+        assert_eq!(l.error.unwrap().code, code::UNLOCK_FAILED);
+        // Every later start_session / launch_app: reported, the PIN is not
+        // typed again.
+        for _ in 0..3 {
+            let l = e.lock_check("emu-1", &d).await;
+            assert_eq!(l.locked, Some(true));
+            assert!(l.error.unwrap().message.contains("paused"));
+        }
+        assert_eq!(u.unlocks(), 1);
+        // Seen unlocked (e.g. the user unlocked it by hand): resumes.
+        u.locked.store(false, std::sync::atomic::Ordering::SeqCst);
+        e.lock_check("emu-1", &d).await;
+        u.locked.store(true, std::sync::atomic::Ordering::SeqCst);
+        e.lock_check("emu-1", &d).await;
+        assert_eq!(u.unlocks(), 2);
+    }
+
+    #[tokio::test]
+    async fn unknown_state_after_auto_unlock_is_not_reported_as_unlocked() {
+        let e = auto_unlock_engine(true, Some("2580"));
+        let u = FakeUnlocker::new(true, Ok(None));
+        let d: Arc<dyn PinUnlocker> = u.clone();
+        let l = e.lock_check("emu-1", &d).await;
+        assert_eq!((l.locked, l.auto_unlocked), (None, false));
+        let mut v = json!({});
+        l.merge_into(&mut v, "emu-1", None);
+        assert_eq!(v["locked"], Value::Null, "{v}");
+        assert!(v.get("auto_unlocked").is_none(), "{v}");
+    }
+
+    /// A session whose page source is the Flutter tab bar fixture.
+    async fn tabs_session() -> (Engine, MockServer) {
+        let server = helper().await;
+        Mock::given(method("GET"))
+            .and(path("/session/S/source"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"value": crate::uitree::tests::FLUTTER_TABS})),
+            )
+            .mount(&server)
+            .await;
+        let e = engine(android_runner());
+        e.start_session(None, None, None, None, Some(server.address().port()), true)
+            .await
+            .unwrap();
+        (e, server)
+    }
+
+    async fn reply(server: &MockServer, verb: &str, p: &str, value: Value) {
+        Mock::given(method(verb))
+            .and(path(p.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": value })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn find_elements_match_modes_hints_and_labels() {
+        use crate::driver::MatchMode;
+        let (e, server) = tabs_session().await;
+        // Exact: the helper finds nothing (the label is multi-line).
+        Mock::given(method("POST"))
+            .and(path("/session/S/elements"))
+            .and(wiremock::matchers::body_string_contains(
+                "@content-desc='Messages'",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": []})))
+            .mount(&server)
+            .await;
+        // Prefix: the xpath uses starts-with.
+        Mock::given(method("POST"))
+            .and(path("/session/S/elements"))
+            .and(wiremock::matchers::body_string_contains(
+                "starts-with(@content-desc, 'Messages')",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"value": [{"ELEMENT": "m1"}]})),
+            )
+            .mount(&server)
+            .await;
+        reply(&server, "GET", "/session/S/element/m1/text", json!("")).await;
+        reply(
+            &server,
+            "GET",
+            "/session/S/element/m1/rect",
+            json!({"x": 270, "y": 2200, "width": 270, "height": 200}),
+        )
+        .await;
+
+        let none = e
+            .find_elements(None, Locator::Text, "Messages", TextMatch::EXACT, true, 20)
+            .await
+            .unwrap();
+        assert_eq!(none["count"], 0);
+        let hint = none["hint"].as_str().unwrap();
+        assert!(hint.contains("match: prefix"), "{hint}");
+        assert!(hint.contains("1 element starts with"), "{hint}");
+        assert_eq!(none["suggestion"]["match"], "prefix");
+        assert_eq!(none["suggestion"]["count"], 1);
+        assert_eq!(none["suggestion"]["examples"][0], "Messages\nTab 2 of 4");
+
+        let prefix = TextMatch::new(MatchMode::Prefix, false);
+        let found = e
+            .find_elements(None, Locator::Text, "Messages", prefix, true, 20)
+            .await
+            .unwrap();
+        assert_eq!(found["count"], 1, "{found}");
+        let el = &found["elements"][0];
+        assert_eq!(el["id"], "m1");
+        assert_eq!(el["label"], "Messages\nTab 2 of 4", "{el}");
+        assert_eq!(el["identifier"], "tab_messages", "{el}");
+        assert_eq!(el["class"], "android.view.View", "{el}");
+        assert_eq!(el["flags"], json!(["clickable"]), "{el}");
+        assert!(found.get("hint").is_none());
+
+        // Lower case needs ignore_case: the hint says so.
+        Mock::given(method("POST"))
+            .and(path("/session/S/elements"))
+            .and(wiremock::matchers::body_string_contains("'messages'"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": []})))
+            .mount(&server)
+            .await;
+        let none = e
+            .find_elements(
+                None,
+                Locator::AccessibilityId,
+                "messages",
+                prefix,
+                false,
+                20,
+            )
+            .await
+            .unwrap();
+        assert_eq!(none["suggestion"]["ignore_case"], true, "{none}");
+        assert!(none["hint"].as_str().unwrap().contains("ignore_case: true"));
+
+        // ignore_case runs on the page source (full Unicode folding) and the
+        // helper is asked for the exact matched label.
+        Mock::given(method("POST"))
+            .and(path("/session/S/elements"))
+            .and(wiremock::matchers::body_string_contains(
+                r#"//*[@content-desc='Messages\nTab 2 of 4']"#,
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"value": [{"ELEMENT": "m1"}]})),
+            )
+            .mount(&server)
+            .await;
+        let ci = e
+            .find_elements(
+                None,
+                Locator::AccessibilityId,
+                "MESSAGES",
+                TextMatch::new(MatchMode::Prefix, true),
+                false,
+                20,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ci["count"], 1, "{ci}");
+        // Nothing matches: no helper round-trip with an empty selector.
+        let ci = e
+            .find_elements(
+                None,
+                Locator::Text,
+                "ΑΘΗΝΑ",
+                TextMatch::new(MatchMode::Contains, true),
+                false,
+                20,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ci["count"], 0, "{ci}");
+
+        // Match modes only apply to text / accessibility_id.
+        let err = e
+            .find_elements(None, Locator::Class, "View", prefix, true, 20)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, code::INVALID_ARGUMENT);
+    }
+
+    #[tokio::test]
+    async fn get_element_reports_label_identifier_class_and_flags() {
+        let (e, server) = tabs_session().await;
+        // On the selected Home tab: found in the page source by its rect.
+        reply(&server, "GET", "/session/S/element/h1/text", json!("")).await;
+        reply(
+            &server,
+            "GET",
+            "/session/S/element/h1/rect",
+            json!({"x": 0, "y": 2200, "width": 270, "height": 200}),
+        )
+        .await;
+        let el = e.get_element(None, "h1", &[]).await.unwrap();
+        assert_eq!(el["label"], "Home\nTab 1 of 4", "{el}");
+        assert_eq!(el["flags"], json!(["clickable", "selected"]), "{el}");
+        assert_eq!(el["attributes"], json!({}));
+
+        // Not in the source (rect differs): read as attributes instead.
+        reply(&server, "GET", "/session/S/element/x1/text", json!("OK")).await;
+        reply(
+            &server,
+            "GET",
+            "/session/S/element/x1/rect",
+            json!({"x": 1, "y": 2, "width": 3, "height": 4}),
+        )
+        .await;
+        for (a, v) in [
+            ("content-desc", json!("Confirm")),
+            ("resource-id", json!("")),
+            ("class", json!("android.widget.Button")),
+            ("clickable", json!("true")),
+            ("checked", json!("false")),
+            ("enabled", json!("false")),
+        ] {
+            reply(
+                &server,
+                "GET",
+                &format!("/session/S/element/x1/attribute/{a}"),
+                v,
+            )
+            .await;
+        }
+        let el = e.get_element(None, "x1", &[]).await.unwrap();
+        assert_eq!(el["text"], "OK");
+        assert_eq!(el["label"], "Confirm", "{el}");
+        assert!(el.get("identifier").is_none(), "{el}");
+        assert_eq!(el["class"], "android.widget.Button", "{el}");
+        assert_eq!(el["flags"], json!(["clickable", "disabled"]), "{el}");
+    }
+
+    #[tokio::test]
+    async fn get_ui_tree_filters_by_state_flag() {
+        let (e, _server) = tabs_session().await;
+        let f =
+            crate::uitree::Filter::new(crate::uitree::FilterBy::Selected, None, TextMatch::EXACT)
+                .unwrap();
+        let v = e
+            .get_ui_tree(None, false, Some(f), UiSource::Native)
+            .await
+            .unwrap();
+        assert_eq!(v["matches"], 1, "{v}");
+        assert_eq!(v["nodes"][0]["label"], "Home\nTab 1 of 4");
+    }
+
+    #[tokio::test]
+    async fn native_wait_for_idle_waits_out_the_launch_screen() {
+        let server = helper().await;
+        // Launch window (empty), splash (changes), then the settled home tree.
+        for (i, tree) in [
+            "<hierarchy/>",
+            "<hierarchy/>",
+            r#"<hierarchy><android.view.View class="android.view.View" content-desc="Logo" bounds="[0,0][10,10]"/></hierarchy>"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            Mock::given(method("GET"))
+                .and(path("/session/S/source"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": tree})))
+                .up_to_n_times(1)
+                .with_priority(i as u8 + 1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/session/S/source"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"value": crate::uitree::tests::FLUTTER_TABS})),
+            )
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        let mut cfg = test_cfg();
+        cfg.flutter.native_idle_min_quiet_ms = 200;
+        // The default quiet window (no quiet_ms) is raised to the minimum.
+        cfg.flutter.idle_quiet_ms = 10;
+        let runner = android_runner();
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| true));
+        e.poll = Duration::from_millis(5);
+        e.start_session(None, None, None, None, Some(server.address().port()), true)
+            .await
+            .unwrap();
+        let w = e.wait_for_idle(None, None, Some(5000)).await.unwrap();
+        assert_eq!(w["idle"], true, "{w}");
+        assert_eq!(w["source"], "native_tree_settle");
+        // 3 launch/splash samples, then 3 identical home samples over >= 200 ms.
+        assert!(w["samples"].as_u64().unwrap() >= 6, "{w}");
+        assert_eq!(w["stable_samples"], 3, "{w}");
+        assert!(w["stable_ms"].as_u64().unwrap() >= 200, "{w}");
+        assert!(w["waited_ms"].as_u64().unwrap() >= 200, "{w}");
+        assert!(w.get("note").is_none(), "{w}");
+        assert!(w["reason"].is_string(), "{w}");
+
+        // A timeout shorter than the quiet window reports idle=false.
+        let w = e.wait_for_idle(None, None, Some(100)).await.unwrap();
+        assert_eq!(w["idle"], false, "{w}");
+        assert!(w["waited_ms"].as_u64().unwrap() >= 100, "{w}");
     }
 
     fn two_device_runner() -> FakeRunner {

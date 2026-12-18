@@ -242,6 +242,8 @@ fn run(c: &mut McpClient, serial: &str, artifacts: &Path) {
         json!({"device": serial, "platform": "android", "app_id": AUT}),
     );
     assert_eq!(s["device"], serial, "{s}");
+    // The emulator has no lock screen PIN and is awake.
+    assert_eq!(s["locked"], false, "{s}");
     assert!(
         s["session_id"].as_str().is_some_and(|v| !v.is_empty()),
         "{s}"
@@ -281,6 +283,11 @@ fn run(c: &mut McpClient, serial: &str, artifacts: &Path) {
         json!({"filter_by": "text", "filter_value": "App"}),
     );
     assert!(filtered["matches"].as_u64().unwrap_or(0) >= 1, "{filtered}");
+    let clickable = c.ok("get_ui_tree", json!({"filter_by": "clickable"}));
+    assert!(
+        clickable["matches"].as_u64().unwrap_or(0) >= 1,
+        "{clickable}"
+    );
 
     step(c, "find_elements / get_element");
     let items = c.ok(
@@ -295,6 +302,25 @@ fn run(c: &mut McpClient, serial: &str, artifacts: &Path) {
     );
     assert_eq!(el["text"], "App", "{el}");
     assert_eq!(el["attributes"]["resource-id"], "android:id/text1", "{el}");
+    assert_eq!(el["identifier"], "android:id/text1", "{el}");
+    assert!(
+        el["class"].as_str().is_some_and(|c| c.contains("TextView")),
+        "{el}"
+    );
+    // Match modes: an exact search for a partial label finds nothing but
+    // says which mode would; prefix finds it, with its details.
+    let none = c.ok(
+        "find_elements",
+        json!({"by": "text", "value": "Accessibilit"}),
+    );
+    assert_eq!(none["count"], 0, "{none}");
+    assert_eq!(none["suggestion"]["match"], "prefix", "{none}");
+    let pre = c.ok(
+        "find_elements",
+        json!({"by": "text", "value": "accessibilit", "match": "prefix", "ignore_case": true}),
+    );
+    assert!(pre["count"].as_u64().unwrap_or(0) >= 1, "{pre}");
+    assert!(pre["elements"][0]["class"].is_string(), "{pre}");
     let none = c.ok(
         "find_elements",
         json!({"by": "id", "value": "no_such_view_e2e"}),
@@ -347,7 +373,8 @@ fn run(c: &mut McpClient, serial: &str, artifacts: &Path) {
     c.wait_tree(&["\"Accessibility\""], UI_TIMEOUT);
 
     step(c, "launch_app activity, type_text / clear");
-    c.ok("launch_app", json!({"app_id": AUT_CONTROLS}));
+    let l = c.ok("launch_app", json!({"app_id": AUT_CONTROLS}));
+    assert_eq!(l["locked"], false, "{l}");
     let edit = c.find_one("id", "edit", UI_TIMEOUT);
     c.ok(
         "type_text",

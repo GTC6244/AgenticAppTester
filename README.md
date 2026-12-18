@@ -436,6 +436,7 @@ helper_release_url = "https://github.com/appium/appium-uiautomator2-server/relea
 # test_apk   = "/path/uia2-test.apk"
 startup_timeout_secs = 30
 unlock_step_delay_ms = 300
+unlock_verify_timeout_ms = 3000  # after the PIN, re-read the lock state this long (keyguard dismiss animation)
 auto_accept_install_prompts = true   # tap our own helper's OEM install prompts (see "OEM install settings")
 # install_prompt_buttons = ["Install", "Continue installation", "Allow"]   # override the button texts
 
@@ -473,6 +474,8 @@ rpc_timeout_ms = 10000
 auto_wait_for_idle = false       # true: wait_for_idle before get_ui_tree / find_elements / get_element / screenshot
 idle_quiet_ms = 500              # no Flutter.Frame for this long = idle
 idle_timeout_ms = 10000
+native_idle_samples = 3          # no VM service: identical page sources needed in a row...
+native_idle_min_quiet_ms = 1000  # ...spanning at least this long (or quiet_ms); empty/splash trees 3x as long
 driver_extension = false         # Tier 2: use ext.flutter.driver (needs enableFlutterDriverExtension())
 max_rect_nodes = 300             # widgets per tree read that get a global rect
 ios_device_log_command = ["idevicesyslog", "-u", "{udid}", "-m", "Dart VM service is listening on"]
@@ -481,6 +484,7 @@ ios_simulator_log_command = ["xcrun", "simctl", "spawn", "{udid}", "log", "show"
 
 [devices."emulator-5554"]
 pin = "1234"                     # optional; never logged
+auto_unlock_on_start = false     # true: start_session / launch_app unlock a locked device with pin
 
 [devices."00008110-001A2B3C4D5E"]
 pin = "123456"
@@ -500,24 +504,32 @@ one connected device) exists.
 | Tool | Purpose |
 |---|---|
 | `list_devices` | Lists Android devices from adb (with the installed vs pinned UiA2 helper version) and iOS UDIDs (with `os_version` and `xcode_supported`: whether the selected Xcode can run WDA on that iOS; `null` when unknown or when the provisioner is not `xcodebuild`), each with its `lease` (`available`, `leased_by_me`, or `leased_by_other` with pid, session, client and age), plus this server's sessions. Cleans up stale leases first. |
-| `start_session` | `device?`, `platform?`, `model?`, `app_id?`, `port?`, `launch_helper?`. Leases the device, allocates a port, forwards, ensures the helper is up, creates a session, and optionally launches the app. Without `device`, takes the first connected device matching `platform`/`model` that no other agent holds. Reports `flutter: {available, mode, capabilities}`. |
+| `start_session` | `device?`, `platform?`, `model?`, `app_id?`, `port?`, `launch_helper?`. Leases the device, allocates a port, forwards, ensures the helper is up, creates a session, and optionally launches the app. Without `device`, takes the first connected device matching `platform`/`model` that no other agent holds. Reports `locked: true\|false` (plus `lock_hint` when locked; with `auto_unlock_on_start` and a `pin` configured it unlocks first and reports `auto_unlocked: true`) and `flutter: {available, mode, capabilities}`. Without `app_id`, the `flutter` block only describes the foreground app at session start (`scope`, `foreground_app`, `note`). |
 | `end_session` | `stop_helper?` (default false). Deletes the session, removes its forward and releases the device lease. |
 | `release_device` | `udid`, `force?`. Frees a lease: your own (ends your session), a crashed server's (cleans it up), or, with `force=true`, a live but stuck server's (terminates that server process). |
-| `get_ui_tree` | Compact annotated outline. `raw=true` returns the XML; `filter_by`/`filter_value` return only matching nodes. `source: "flutter"` returns the Flutter widget tree instead (debug builds; falls back to native with a note). |
-| `find_elements` | `by` (`id`, `accessibility_id`, `text`, `class`, `xpath`, `predicate`/`class_chain` on iOS, `uiselector` on Android; `flutter_key`, `flutter_type`, `flutter_text` against the Flutter widget tree) and `value`. Returns element IDs with text and rect. |
-| `get_element` | `element_id`, `attributes?`. Returns text, rect and the requested attributes. |
+| `get_ui_tree` | Compact annotated outline. `raw=true` returns the XML; `filter_by`/`filter_value` return only matching nodes: by `id`, `accessibility_id`, `text` or `class` (with `match` / `ignore_case` for text and labels), or by a state flag (`selected`, `checked`, `enabled`, `disabled`, `focused`, `clickable`, `checkable`, `scrollable`, `editable`; `filter_value` `"true"` by default, or `"false"`). `source: "flutter"` returns the Flutter widget tree instead (debug builds; falls back to native with a note). |
+| `find_elements` | `by` (`id`, `accessibility_id`, `text`, `class`, `xpath`, `predicate`/`class_chain` on iOS, `uiselector` on Android; `flutter_key`, `flutter_type`, `flutter_text` against the Flutter widget tree) and `value`. For `text` / `accessibility_id`: `match` (`exact` default, `prefix`, `contains`) and `ignore_case`. Returns element IDs, each with `text`, `rect`, `label` (content-desc / accessibility label), `identifier` (resource-id / accessibility identifier), `class` and `flags` (`clickable`, `selected`, `checked`, `focused`, `disabled`, …). When an exact search finds nothing but a relaxed one would, the result carries a `hint` and a `suggestion` (`match`, `ignore_case`, `count`, `examples`). |
+| `get_element` | `element_id`, `attributes?`. Returns text, rect, label, identifier, class and flags, plus the requested attributes. |
 | `tap` | `element_id`, or `x` and `y`. |
 | `type_text` | `text`, `element_id?` (without it, types into the focused element). |
 | `clear` | `element_id`. |
 | `swipe` | `from_x`, `from_y`, `to_x`, `to_y`, `duration_ms?`. |
 | `long_press` | `element_id`, or `x` and `y`; `duration_ms?`. |
 | `press_key` | `back` (Android only), `home`, `enter`, `delete`, `tab`, `space`, `volume_up`/`volume_down`, `menu`, `app_switch`, or `keycode:<n>` (Android). |
-| `launch_app` / `terminate_app` | `app_id`: an Android package (or `package/activity`; letters, digits, `_` and `.` only, because it goes through `adb shell`) or an iOS bundle id. |
+| `launch_app` / `terminate_app` | `launch_app` reports `locked`; on a locked device the app starts behind the lock screen and the result has a `warning` (unless `auto_unlock_on_start` unlocked it first). `app_id`: an Android package (or `package/activity`; letters, digits, `_` and `.` only, because it goes through `adb shell`) or an iOS bundle id. |
 | `get_active_app` | Returns the foreground app, plus `flutter: {available, mode, capabilities}` (re-detects the VM service when the foreground app changed or the connection dropped). |
-| `wait_for_idle` | `quiet_ms?`, `timeout_ms?`. Flutter VM service: no `Flutter.Frame` for `quiet_ms`. Otherwise: two identical native page sources `quiet_ms` apart. Returns `idle: false` on timeout (not an error). |
+| `wait_for_idle` | `quiet_ms?`, `timeout_ms?`. Flutter VM service: no `Flutter.Frame` for `quiet_ms`. Otherwise: the native page source identical in `flutter.native_idle_samples` (3) samples in a row spanning `quiet_ms` if given, else at least `flutter.native_idle_min_quiet_ms` (1 s; an explicit `quiet_ms` is used as given, so an agent can trade robustness for latency); a (nearly) empty tree, as on a launch or splash screen, must hold still three times as long. Reports `samples` (and `polls`, the re-reads), `stable_samples`, `stable_ms`, `waited_ms` and `reason`. Returns `idle: false` on timeout (not an error). |
 | `is_locked` / `lock_device` | Lock state, and locking the screen. |
 | `unlock_device` | `pin?`, which falls back to the configured PIN. Uses adb on Android and the ESP32 keyboard on iOS. |
 | `screenshot` | PNG. A fallback only. |
+
+**Locked devices.** `start_session` and `launch_app` check the lock screen first. A locked device is reported as
+`locked: true` with a hint to call `unlock_device`; nothing is typed unless you opt in per device with
+`auto_unlock_on_start = true` (and a `pin`), in which case the device is unlocked before the app is launched.
+Nothing is typed into a device that is already unlocked. If an automatic unlock fails, the result carries
+`auto_unlock_error`, and the PIN is not typed again automatically on that device until it has been seen unlocked or
+`unlock_device` succeeds (iOS also keeps its persisted failed-attempt guard). When the state after typing cannot be
+read, `locked` is `null`.
 
 Example `get_ui_tree` output (Flutter app on Android):
 
@@ -667,6 +679,12 @@ back **silently** to the native path. `start_session`, `launch_app` and `get_act
     "reason": "com.example.app runs a Flutter engine but printed no Dart VM service URI: a release build ..."}}
 ```
 
+The full block (with `reason`) is reported once per session for each fallback state. Later `launch_app` /
+`get_active_app` responses carry a compact block of the same shape,
+`"flutter": {"available": false, "mode": "release", "app": "…", "summary": "unavailable (release)"}`, and the
+`reason` of `wait_for_idle`, finder fallbacks and tree notes uses the short form, until the state changes (another app, a reconnect). An available widget
+tree is always reported in full.
+
 `mode` is `debug`, `profile`, `release`, `not_flutter`, `unknown` or `disabled`. In fallback,
 `get_ui_tree { source: "flutter" }` returns the native tree with a note, `flutter_key` / `flutter_text` run as
 `id` / `text`, and `flutter_type` fails with `unsupported`. A profile build keeps frame events, so
@@ -703,6 +721,12 @@ The native tree comes from Flutter's semantics tree and works on every build:
 - **Labels and text:** `by: "accessibility_id"` matches content-desc on Android, and name or label on iOS.
   `by: "text"` matches `text` or `content-desc` on Android, and label, value or name on iOS. Use `text` when
   you are not sure which one a widget uses.
+- **Multi-line labels:** Flutter joins a widget's semantics into one label, e.g. a tab is
+  `"Messages\nTab 2 of 4"`. An exact search for `Messages` finds nothing (the result's `hint` says so); use
+  `find_elements { by: "text", value: "Messages", match: "prefix" }`. `match: "contains"` and
+  `ignore_case: true` work the same way on both platforms, with full Unicode case folding (XPath `starts-with` /
+  `contains` on Android, where `ignore_case` is matched on the page source and the matching nodes are then selected
+  by their exact labels; `BEGINSWITH` / `CONTAINS` / `[c]` predicates on iOS).
 - `ValueKey`/`Key` values are **not** exposed to native accessibility. To make a keyed widget findable in a
   release build, wrap it in `Semantics(identifier: …)` or give it a `semanticsLabel`/`Tooltip`.
 - **Limits:** widgets without semantics are invisible to this path, for example `CustomPaint`, canvases, games,

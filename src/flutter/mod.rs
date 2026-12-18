@@ -159,6 +159,9 @@ pub struct FlutterContext {
     /// Serializes detection, re-detection and teardown, so concurrent tool
     /// calls never overwrite (and leak) each other's forward and port lease.
     detect: tokio::sync::Mutex<()>,
+    /// The fallback state (mode, app, reason) whose full reason the agent has
+    /// already been given: later responses carry the short summary only.
+    reported: Mutex<Option<String>>,
 }
 
 pub fn is_flutter_id(id: &str) -> bool {
@@ -188,6 +191,7 @@ impl FlutterContext {
             cache: Mutex::new(Cache::default()),
             generation: AtomicU64::new(0),
             detect: tokio::sync::Mutex::new(()),
+            reported: Mutex::new(None),
         }
     }
 
@@ -389,6 +393,78 @@ impl FlutterContext {
             v["isolate"] = json!(c.isolate);
         }
         v
+    }
+
+    /// Short state, e.g. `available (debug)`, `unavailable (release)`.
+    pub async fn summary(&self) -> String {
+        let mut inner = self.inner.lock().await;
+        Self::check_alive(&mut inner);
+        Self::summary_of(&inner)
+    }
+
+    fn summary_of(inner: &Inner) -> String {
+        let mode = serde_json::to_value(inner.mode)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        match inner.mode {
+            Mode::Disabled => "disabled".into(),
+            _ if inner.conn.as_ref().is_some_and(|c| c.inspector.is_some()) => {
+                format!("available ({mode})")
+            }
+            _ => format!("unavailable ({mode})"),
+        }
+    }
+
+    /// Marks the current fallback state as reported; true if it already was.
+    fn mark_reported(&self, inner: &Inner) -> bool {
+        let key = format!("{:?}|{:?}|{:?}", inner.mode, inner.app, inner.reason);
+        let mut r = self.reported.lock().unwrap_or_else(|p| p.into_inner());
+        if r.as_deref() == Some(key.as_str()) {
+            return true;
+        }
+        *r = Some(key);
+        false
+    }
+
+    /// The `flutter` block for start_session / launch_app / get_active_app:
+    /// the full [`status`](Self::status) while the widget tree is available,
+    /// or the first time a fallback (with its reason) is reported in this
+    /// session; afterwards a compact object of the same shape (`available`,
+    /// `mode`, `app`, plus `summary`, e.g. `"unavailable (release)"`) without
+    /// the reason and capabilities, until the state changes.
+    pub async fn report(&self) -> Value {
+        let full = self.status().await;
+        if full["available"] == json!(true) {
+            return full;
+        }
+        let inner = self.inner.lock().await;
+        if self.mark_reported(&inner) {
+            json!({
+                "available": false,
+                "mode": inner.mode,
+                "app": inner.app,
+                "summary": Self::summary_of(&inner),
+            })
+        } else {
+            full
+        }
+    }
+
+    /// The fallback reason the first time it is reported in this session,
+    /// afterwards the short summary (for wait_for_idle, finder fallbacks and
+    /// tree notes).
+    pub async fn note(&self) -> String {
+        let mut inner = self.inner.lock().await;
+        Self::check_alive(&mut inner);
+        if self.mark_reported(&inner) {
+            Self::summary_of(&inner)
+        } else {
+            inner
+                .reason
+                .clone()
+                .unwrap_or_else(|| Self::summary_of(&inner))
+        }
     }
 
     /// Fallback reason for error messages.
@@ -1283,6 +1359,50 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn fallback_reason_is_reported_once_per_state() {
+        let f = FlutterContext::new(cfg());
+        f.set_unavailable(
+            Some("com.x".into()),
+            Mode::Release,
+            "com.x runs a Flutter engine but printed no Dart VM service URI: a release build",
+        )
+        .await;
+        // First report: the full block with the reason.
+        let first = f.report().await;
+        assert!(
+            first["capabilities"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("release build"),
+            "{first}"
+        );
+        // Afterwards: the short form, also for notes.
+        let short = f.report().await;
+        assert_eq!(
+            short,
+            json!({"available": false, "mode": "release", "app": "com.x",
+                   "summary": "unavailable (release)"})
+        );
+        assert_eq!(f.note().await, "unavailable (release)");
+        assert_eq!(f.summary().await, "unavailable (release)");
+        // A new state (another app) is reported in full again, once.
+        f.set_unavailable(Some("com.y".into()), Mode::NotFlutter, "no Flutter engine")
+            .await;
+        assert_eq!(f.note().await, "no Flutter engine");
+        assert_eq!(f.report().await["summary"], "unavailable (not_flutter)");
+
+        // An available widget tree is always reported in full.
+        let vm = MockVm::start(debug_app(&[])).await;
+        let f = attached(&vm, cfg(), 1.0).await;
+        assert_eq!(f.report().await["available"], true);
+        assert_eq!(f.report().await["available"], true);
+        assert_eq!(f.summary().await, "available (debug)");
+        let mut c = cfg();
+        c.enabled = false;
+        assert_eq!(FlutterContext::new(c).summary().await, "disabled");
     }
 
     #[tokio::test]

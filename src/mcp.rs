@@ -14,9 +14,10 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::driver::{Locator, Platform, Target};
+use crate::driver::{Locator, MatchMode, Platform, Target, TextMatch};
 use crate::engine::{Engine, UiSource};
 use crate::error::{Result, ToolError};
+use crate::uitree::{FILTER_BY_VALUES, Filter, FilterBy};
 
 type ToolResult = std::result::Result<CallToolResult, ErrorData>;
 
@@ -87,9 +88,16 @@ pub struct UiTreeArgs {
     pub device: Option<String>,
     /// Return the raw XML page source instead of the compact outline.
     pub raw: Option<bool>,
-    /// Only return nodes matching this locator (id, accessibility_id, text, class).
-    pub filter_by: Option<Locator>,
+    /// Only return matching nodes: by locator (id, accessibility_id, text, class; needs
+    /// filter_value) or by state flag (selected, checked, enabled, disabled, focused,
+    /// clickable, checkable, scrollable, editable; filter_value "true" (default) or "false").
+    pub filter_by: Option<FilterBy>,
     pub filter_value: Option<String>,
+    /// For filter_by text / accessibility_id: exact (default), prefix or contains.
+    #[serde(rename = "match")]
+    pub match_mode: Option<MatchMode>,
+    /// For filter_by text / accessibility_id: compare case-insensitively (default false).
+    pub ignore_case: Option<bool>,
     /// native (default): UiA2 helper / WebDriverAgent tree. flutter: widget tree from the
     /// Flutter VM service (debug builds: types, keys, text, global rects);
     /// falls back to native with a note when unavailable.
@@ -99,7 +107,9 @@ pub struct UiTreeArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct WaitIdleArgs {
     pub device: Option<String>,
-    /// Quiet period that counts as idle (default flutter.idle_quiet_ms, 500).
+    /// Quiet period that counts as idle (default flutter.idle_quiet_ms, 500). Native
+    /// fallback without quiet_ms: at least flutter.native_idle_min_quiet_ms (1000); an
+    /// explicit quiet_ms is used as given.
     pub quiet_ms: Option<u64>,
     /// Give up after this long and report idle=false (default 10000).
     pub timeout_ms: Option<u64>,
@@ -116,7 +126,16 @@ pub struct FindArgs {
     /// flutter_key / flutter_text fall back to id / text otherwise).
     pub by: Locator,
     pub value: String,
-    /// Also fetch text and rect for each match (default true).
+    /// For by text / accessibility_id (and flutter_text falling back to text): exact
+    /// (default), prefix or contains. Flutter joins multi-line labels into one
+    /// content-desc / label, e.g. "Messages\nTab 2 of 4": find it with
+    /// value "Messages" and match "prefix".
+    #[serde(rename = "match")]
+    pub match_mode: Option<MatchMode>,
+    /// For by text / accessibility_id: compare case-insensitively (default false).
+    pub ignore_case: Option<bool>,
+    /// Also return text, rect, label, identifier, class and state flags for each match
+    /// (default true).
     pub describe: Option<bool>,
     /// Max elements to return (default 20).
     pub limit: Option<usize>,
@@ -234,7 +253,10 @@ impl AppTesterServer {
         description = "Start an automation session on a device: leases the device (fails with device_busy if \
                        another agent's server holds it), allocates a per-device host port, sets up the \
                        port forward, makes sure the on-device helper (the UiA2 helper / WebDriverAgent) answers \
-                       /status (launching it if needed), creates a helper session and optionally launches app_id."
+                       /status (launching it if needed), creates a helper session and optionally launches app_id. \
+                       Reports locked: true|false (with lock_hint when locked: call unlock_device before reading \
+                       the UI; auto_unlock_on_start in the config unlocks automatically) and a flutter block \
+                       (without app_id it only describes the foreground app at session start)."
     )]
     async fn start_session(
         &self,
@@ -288,18 +310,27 @@ impl AppTesterServer {
         description = "Read the current UI as a compact annotated outline: one line per meaningful node with \
                        class, \"text\", label= (content-desc / accessibility label), id= (resource-id / \
                        accessibility identifier), value=, [x,y wxh] and {flags}. Use filter_by/filter_value to \
-                       return only matching nodes, raw=true for the XML source. source=\"flutter\" returns the \
+                       return only matching nodes (by id / accessibility_id / text / class, with match / \
+                       ignore_case for text and labels; or by a state flag such as selected, checked, enabled, \
+                       focused, clickable), raw=true for the XML source. source=\"flutter\" returns the \
                        Flutter widget tree instead (type, key=, \"text\", global [x,y wxh]) when the app is a \
                        debug build with a reachable Dart VM service."
     )]
     async fn get_ui_tree(&self, Parameters(a): Parameters<UiTreeArgs>) -> ToolResult {
+        let m = TextMatch::new(
+            a.match_mode.unwrap_or_default(),
+            a.ignore_case.unwrap_or(false),
+        );
         let filter = match (a.filter_by, a.filter_value) {
-            (Some(by), Some(v)) => Some((by, v)),
+            (Some(by), v) => match Filter::new(by, v, m) {
+                Ok(f) => Some(f),
+                Err(e) => return Ok(to_result(Err(e))),
+            },
             (None, None) => None,
-            _ => {
-                return Ok(to_result(Err(ToolError::invalid(
-                    "pass both filter_by and filter_value",
-                ))));
+            (None, Some(_)) => {
+                return Ok(to_result(Err(ToolError::invalid(format!(
+                    "filter_value needs filter_by: {FILTER_BY_VALUES}"
+                )))));
             }
         };
         Ok(to_result(
@@ -315,8 +346,14 @@ impl AppTesterServer {
     }
 
     #[tool(
-        description = "Find elements and return their (ephemeral) element IDs, with text and rect. \
-                          Re-run after the UI changes; old IDs go stale."
+        description = "Find elements and return their (ephemeral) element IDs, each with text, rect, label \
+                       (content-desc / accessibility label), identifier (resource-id / accessibility identifier), \
+                       class and state flags (clickable, selected, checked, focused, disabled, ...). For text and \
+                       accessibility_id, match: exact (default) | prefix | contains and ignore_case: true relax the \
+                       comparison: Flutter labels are often multi-line (\"Messages\\nTab 2 of 4\"), so search \
+                       {by: text, value: \"Messages\", match: prefix}. When an exact search finds nothing but a \
+                       relaxed one would, the result has a hint and a suggestion. Re-run after the UI changes; \
+                       old IDs go stale."
     )]
     async fn find_elements(&self, Parameters(a): Parameters<FindArgs>) -> ToolResult {
         Ok(to_result(
@@ -325,6 +362,10 @@ impl AppTesterServer {
                     a.device.as_deref(),
                     a.by,
                     &a.value,
+                    TextMatch::new(
+                        a.match_mode.unwrap_or_default(),
+                        a.ignore_case.unwrap_or(false),
+                    ),
                     a.describe.unwrap_or(true),
                     a.limit.unwrap_or(20),
                 )
@@ -332,7 +373,10 @@ impl AppTesterServer {
         ))
     }
 
-    #[tool(description = "Get an element's text, rect and the requested attributes.")]
+    #[tool(
+        description = "Get an element's text, rect, label (content-desc / accessibility label), identifier, \
+                       class and state flags, plus the requested attributes."
+    )]
     async fn get_element(&self, Parameters(a): Parameters<ElementArgs>) -> ToolResult {
         Ok(to_result(
             self.engine
@@ -409,7 +453,13 @@ impl AppTesterServer {
         ))
     }
 
-    #[tool(description = "Launch (or bring to foreground) an app by package / bundle id.")]
+    #[tool(
+        description = "Launch (or bring to foreground) an app by package / bundle id. Reports locked: \
+                       true|false; on a locked device the app starts behind the lock screen and the result has a \
+                       warning (call unlock_device), unless auto_unlock_on_start unlocked it first. Also reports \
+                       the app's flutter block (a fallback reason is given in full once per session, later as a compact \
+                       {available, mode, app, summary: \"unavailable (release)\"})."
+    )]
     async fn launch_app(&self, Parameters(a): Parameters<AppArgs>) -> ToolResult {
         Ok(to_result(
             self.engine.launch_app(a.device.as_deref(), &a.app_id).await,
@@ -428,7 +478,9 @@ impl AppTesterServer {
     #[tool(
         description = "Wait until the UI settles. With a Flutter VM service: no Flutter.Frame event for quiet_ms \
                        (plus ext.flutter.driver waitUntilNoTransientCallbacks when Tier 2 is enabled). \
-                       Otherwise: two identical native page sources quiet_ms apart. Returns idle=false on timeout."
+                       Otherwise: the native page source unchanged across several samples (default 3) spanning \
+                       quiet_ms (default: at least 1000 ms); a (nearly) empty launch / splash tree must hold still 3x as \
+                       long. Returns idle=false on timeout."
     )]
     async fn wait_for_idle(&self, Parameters(a): Parameters<WaitIdleArgs>) -> ToolResult {
         Ok(to_result(
@@ -486,8 +538,10 @@ const INSTRUCTIONS: &str = "Drives native mobile apps through on-device UI autom
 iOS WebDriverAgent). Flow: list_devices -> start_session -> get_ui_tree / find_elements -> tap / type_text / swipe. \
 Element IDs are ephemeral: after any UI change, re-query instead of reusing old IDs. Tool errors carry \
 error.kind: 'transport' (port forward / helper / adb / keyboard plumbing broke: end_session + start_session) or \
-'app' (element missing or stale, app crashed, wrong PIN, bad arguments: re-read the UI). If the device is locked, \
-call unlock_device. screenshot is a fallback only. Devices are leased per server process: \
+'app' (element missing or stale, app crashed, wrong PIN, bad arguments: re-read the UI). start_session and \
+launch_app report locked: if true, call unlock_device before reading the UI. find_elements by text / \
+accessibility_id takes match: prefix | contains and ignore_case (Flutter labels are often multi-line, e.g. \
+\"Messages\\nTab 2 of 4\"); results carry label, identifier, class and state flags. screenshot is a fallback only. Devices are leased per server process: \
 start_session fails with code device_busy while another agent uses the device; pick another one or wait. \
 Flutter debug builds: start_session / get_active_app report flutter.available; then get_ui_tree \
 source=flutter, find_elements by flutter_key / flutter_type / flutter_text, and wait_for_idle before reading. \
@@ -563,6 +617,39 @@ mod tests {
         );
         assert!(target(Some("e".into()), Some(1.0), None).is_err());
         assert!(target(None, None, None).is_err());
+    }
+
+    #[test]
+    fn new_options_are_discoverable_in_the_schemas() {
+        let tools = AppTesterServer::tool_router().list_all();
+        let tool = |n: &str| {
+            let t = tools.iter().find(|t| t.name == n).unwrap();
+            (
+                serde_json::to_string(&t.input_schema).unwrap(),
+                t.description.clone().unwrap_or_default().to_string(),
+            )
+        };
+        let (schema, desc) = tool("find_elements");
+        for w in ["\"match\"", "prefix", "contains", "ignore_case"] {
+            assert!(
+                schema.contains(w),
+                "find_elements schema lacks {w}: {schema}"
+            );
+        }
+        assert!(
+            desc.contains("match: prefix") && desc.contains("label"),
+            "{desc}"
+        );
+        let (schema, _) = tool("get_ui_tree");
+        for w in ["selected", "checked", "enabled", "focused", "clickable"] {
+            assert!(schema.contains(w), "get_ui_tree schema lacks {w}");
+        }
+        assert!(tool("start_session").1.contains("locked"));
+        assert!(tool("launch_app").1.contains("locked"));
+        for (n, (_, d)) in tools.iter().map(|t| (t.name.to_string(), tool(&t.name))) {
+            assert!(!d.to_lowercase().contains("appium"), "{n}: {d}");
+        }
+        assert!(!INSTRUCTIONS.to_lowercase().contains("appium"));
     }
 
     #[test]

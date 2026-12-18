@@ -13,7 +13,13 @@ pub struct AdbPinUnlocker {
     pub serial: String,
     /// Pause between steps; typing too fast can drop digits.
     pub step_delay: Duration,
+    /// After ENTER: how long the lock state is re-read before the unlock
+    /// counts as failed. Zero: a single read.
+    pub verify_timeout: Duration,
 }
+
+/// Pause between lock-state reads while verifying an unlock.
+const VERIFY_POLL: Duration = Duration::from_millis(250);
 
 /// Lock state from `dumpsys window` (key names vary by Android version).
 pub fn parse_keyguard(dumpsys: &str) -> Option<bool> {
@@ -74,6 +80,21 @@ impl AdbPinUnlocker {
         }
     }
 
+    /// Re-reads the lock state until it clears or `verify_timeout` passes;
+    /// returns whether the device is still locked. Types nothing: on a
+    /// correct PIN, `dumpsys window` keeps reporting the keyguard as showing
+    /// while its dismiss animation runs (a few hundred ms on an emulator).
+    async fn locked_after_entry(&self) -> Result<bool> {
+        let start = tokio::time::Instant::now();
+        loop {
+            let locked = self.is_locked().await?;
+            if !locked || start.elapsed() >= self.verify_timeout {
+                return Ok(locked);
+            }
+            tokio::time::sleep(VERIFY_POLL.min(self.verify_timeout)).await;
+        }
+    }
+
     async fn keyevent(&self, key: &str) -> Result<()> {
         self.adb
             .shell(&self.serial, ["input", "keyevent", key])
@@ -128,7 +149,7 @@ impl PinUnlocker for AdbPinUnlocker {
         self.pause().await;
         self.keyevent("KEYCODE_ENTER").await?;
         self.pause().await;
-        let locked_after = self.is_locked().await?;
+        let locked_after = self.locked_after_entry().await?;
         if locked_after {
             return Err(ToolError::app(code::UNLOCK_FAILED, "device is still locked after entering the PIN")
                 .with_hint("The PIN may be wrong, or the device enforces a lockout delay. Check the screen (screenshot) before retrying; repeated wrong PINs can wipe some devices."));
@@ -167,6 +188,7 @@ mod tests {
             adb: Adb::new(Arc::new(r.clone()), "adb"),
             serial: "emu-1".into(),
             step_delay: Duration::ZERO,
+            verify_timeout: Duration::ZERO,
         }
     }
 
@@ -299,6 +321,57 @@ mod tests {
             .unwrap_err();
         assert!(e.is_transport());
         assert!(!e.message.contains("5555"), "{}", e.message);
+    }
+
+    /// CI flake (main run 50219125926): the right PIN was accepted, but
+    /// `dumpsys window` still said `isKeyguardShowing=true` while the
+    /// keyguard's dismiss animation ran. The lock state is re-read, and
+    /// nothing is typed again.
+    #[tokio::test(start_paused = true)]
+    async fn unlock_waits_out_the_keyguard_dismiss_animation() {
+        // Locked before typing, then still "showing" for two more reads.
+        let r = runner(3);
+        let mut u = unlocker(&r);
+        u.verify_timeout = Duration::from_secs(3);
+        let out = u.unlock(&Pin::new("4321").unwrap()).await.unwrap();
+        assert_eq!(out.locked_after, Some(false));
+        let lines = r.lines();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.ends_with("dumpsys window"))
+                .count(),
+            4
+        );
+        assert_eq!(
+            r.runs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.stdin.is_some())
+                .count(),
+            1,
+            "the PIN is typed once"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wrong_pin_fails_after_the_verify_timeout_without_retyping() {
+        let r = runner(usize::MAX);
+        let mut u = unlocker(&r);
+        u.verify_timeout = Duration::from_secs(1);
+        let start = tokio::time::Instant::now();
+        let e = u.unlock(&Pin::new("0000").unwrap()).await.unwrap_err();
+        assert_eq!(e.code, code::UNLOCK_FAILED);
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        let runs = r.runs.lock().unwrap();
+        assert_eq!(runs.iter().filter(|c| c.stdin.is_some()).count(), 1);
+        assert_eq!(
+            runs.iter()
+                .filter(|c| c.args.iter().any(|a| a == "KEYCODE_ENTER"))
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
