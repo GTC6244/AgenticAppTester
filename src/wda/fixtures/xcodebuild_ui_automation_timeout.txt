@@ -7,7 +7,6 @@ Command line invocation:
 { platform:iOS, arch:arm64, id:00008030-0000AAAABBBBCCCC, name:Test’s iPhone }
 2026-12-17 23:09:05.804 xcodebuild[87838:9375693] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
 2026-12-17 23:09:06.150 xcodebuild[87838:9375693] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
-2026-12-17 23:09:08.227 xcodebuild[87838:9375693] [MT] DVTDevice: Error locating DeviceSupport directory using Optional("arm64e") or Optional("arm64e"): nilError
 2026-12-17 23:09:10.228605-0500 WebDriverAgentRunner-Runner[1851:307763] [Default] Running tests...
 2026-12-17 23:09:10.291699-0500 WebDriverAgentRunner-Runner[1851:307763] [MC] Reading from public effective user settings.
 2026-12-17 23:10:10.641771-0500 WebDriverAgentRunner-Runner[1851:307763] [Default] Failed to initialize for UI testing: Error Domain=com.apple.dt.XCTest.XCTFuture Code=1000 "Timed out while enabling automation mode." UserInfo={NSLocalizedDescription=Timed out while enabling automation mode.}

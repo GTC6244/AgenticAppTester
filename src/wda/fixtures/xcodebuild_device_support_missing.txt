@@ -1,0 +1,18 @@
+Command line invocation:
+    /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test-without-building -xctestrun /Users/test/Library/Caches/agentic-app-tester/wda/derived/v16.15.3_TEAM123456_com.example.WebDriverAgentRunner_d7f732a2_Xcode-26.3-17C529/00008030-0000AAAABBBBCCCC/Build/Products/WebDriverAgentRunner_iphoneos26.2-arm64.xctestrun -destination id=00008030-0000AAAABBBBCCCC
+
+2026-12-18 08:39:08.258 xcodebuild[60706:9819518] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+2026-12-18 08:39:08.260 xcodebuild[60706:9819518] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+2026-12-18 08:39:08.359 xcodebuild[60706:9819518] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+--- xcodebuild: WARNING: Using the first of multiple matching destinations:
+{ platform:iOS, arch:arm64e, id:00008030-0000AAAABBBBCCCC, name:Test’s iPhone }
+{ platform:iOS, arch:arm64, id:00008030-0000AAAABBBBCCCC, name:Test’s iPhone }
+2026-12-18 08:39:08.787 xcodebuild[60706:9819518] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+2026-12-18 08:39:08.991 xcodebuild[60706:9819518] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+2026-12-18 08:39:11.302 xcodebuild[60706:9819518] [MT] DVTDevice: Error locating DeviceSupport directory using Optional("arm64e") or Optional("arm64e"): nilError
+2026-12-18 08:39:12.964980-0500 WebDriverAgentRunner-Runner[2297:487865] [Default] Running tests...
+2026-12-18 08:39:13.019926-0500 WebDriverAgentRunner-Runner[2297:487865] [MC] Reading from public effective user settings.
+2026-12-18 08:40:13.280653-0500 WebDriverAgentRunner-Runner[2297:487865] [Default] Failed to initialize for UI testing: Error Domain=com.apple.dt.XCTest.XCTFuture Code=1000 "Timed out while enabling automation mode." UserInfo={NSLocalizedDescription=Timed out while enabling automation mode.}
+
+
+*** If you believe this error represents a bug, please attach the result bundle at /Users/test/Library/Developer/Xcode/DerivedData/WebDriverAgent-ddkjagcpbhtliofqefpsytfmalvp/Logs/Test/Test-WebDriverAgentRunner-2026.12.18_08-39-08--0500.xcresult

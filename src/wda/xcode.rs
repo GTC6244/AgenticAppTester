@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::{Target, WdaProvisioner, classify, mkdirs, not_configured, path_str, sanitize, secret};
+use super::{
+    Target, WdaProvisioner, classify, mkdirs, not_configured, path_str, sanitize, secret, support,
+};
 use crate::config::WdaConfig;
 use crate::error::{Result, ToolError, code};
 use crate::runner::{Cmd, CommandRunner, run_ok};
@@ -47,9 +49,9 @@ impl WdaProvisioner for XcodebuildProvisioner {
             return super::sim::prepare(&self.cfg, self.runner.as_ref(), target).await;
         }
         let signing = Signing::from_config(&self.cfg)?;
-        let (cmd, derived) = Xcode::new(&self.cfg, self.runner.as_ref())
-            .prepare(target, Some(signing))
-            .await?;
+        let xcode = Xcode::new(&self.cfg, self.runner.as_ref());
+        xcode.check_supports(&target.udid).await?;
+        let (cmd, derived) = xcode.prepare(target, Some(signing)).await?;
         self.derived
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -118,6 +120,25 @@ impl<'a> Xcode<'a> {
             .map(|b| b.trim_start_matches("Build version").trim())
             .unwrap_or("");
         Ok(format!("{name} ({build})"))
+    }
+
+    /// Fails with `xcode_too_old` if the device runs a newer iOS major
+    /// version than this Xcode's iOS SDK, before anything is built or
+    /// launched (XCTest would otherwise time out "enabling automation mode"
+    /// a minute later). Unknown versions pass: the launch decides.
+    async fn check_supports(&self, udid: &str) -> Result<()> {
+        let devices = support::devicectl_devices(self.runner).await;
+        let Some(os) = support::os_version_of(&devices, udid) else {
+            return Ok(());
+        };
+        let Some(sdk) = support::ios_sdk_version(self.runner, &self.cfg.xcodebuild).await else {
+            return Ok(());
+        };
+        if support::supports(&sdk, os) == Some(false) {
+            let xcode = self.version().await.unwrap_or_else(|_| "this Xcode".into());
+            return Err(support::xcode_too_old(&xcode, &sdk, os, udid));
+        }
+        Ok(())
     }
 
     /// The WebDriverAgent checkout and its version.
@@ -635,6 +656,52 @@ pub(crate) mod tests {
             .unwrap();
         let b = &builds(&runner)[0];
         assert!(b.contains("-allowProvisioningUpdates -allowProvisioningDeviceRegistration"));
+    }
+
+    /// A fake Mac whose devicectl reports `os` for `00008030-0001`.
+    fn mac_with_device(os: &'static str) -> FakeRunner {
+        FakeRunner::new(move |c| {
+            if c.program == "xcrun" && c.args.first().map(String::as_str) == Some("devicectl") {
+                let json = format!(
+                    r#"{{"result":{{"devices":[{{"identifier":"ID-1","deviceProperties":{{"osVersionNumber":"{os}"}},"hardwareProperties":{{"udid":"00008030-0001"}}}}]}}}}"#
+                );
+                std::fs::write(c.args.last().unwrap(), json).unwrap();
+                return Ok(Output::ok(""));
+            }
+            if c.args.first().map(String::as_str) == Some("-showsdks") {
+                return Ok(Output::ok(include_str!(
+                    "fixtures/xcodebuild_showsdks_26_3.json"
+                )));
+            }
+            xcode_response(c, None)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_device_newer_than_the_ios_sdk_fails_before_building() {
+        let runner = mac_with_device("27.2.1");
+        let e = XcodebuildProvisioner::new(cfg(), Arc::new(runner.clone()))
+            .prepare(&device())
+            .await
+            .unwrap_err();
+        assert_eq!((e.is_transport(), e.code), (true, code::XCODE_TOO_OLD));
+        for want in ["iOS 27.2.1", "Xcode 26.3 (17C529)", "iOS 26.2 SDK"] {
+            assert!(e.message.contains(want), "{want}: {}", e.message);
+        }
+        assert!(
+            e.hint
+                .unwrap()
+                .contains("Install an Xcode that supports iOS 27")
+        );
+        assert!(builds(&runner).is_empty());
+
+        // A newer minor release of the SDK's major version is fine.
+        let runner = mac_with_device("26.5.2");
+        XcodebuildProvisioner::new(cfg(), Arc::new(runner.clone()))
+            .prepare(&device())
+            .await
+            .unwrap();
+        assert_eq!(builds(&runner).len(), 1);
     }
 
     #[tokio::test]
