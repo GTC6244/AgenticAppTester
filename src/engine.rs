@@ -1811,7 +1811,7 @@ mod tests {
     fn flutter_engine(runner: &FakeRunner, vm_port: u16) -> Engine {
         let mut cfg = test_cfg();
         cfg.flutter.port_range = [vm_port, vm_port];
-        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| true));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(runner)), Arc::new(|_| true));
         e.poll = Duration::from_millis(5);
         e.tree_retry_delay = Duration::ZERO;
         e
@@ -2454,6 +2454,13 @@ mod tests {
         assert_eq!(l["android"][0]["lease"]["state"], "leased_by_other");
         assert_eq!(l["android"][0]["lease"]["session_id"], "S");
         assert_eq!(l["android"][1]["lease"]["state"], "leased_by_me");
+        // Installed vs pinned UiA2 helper, per Android device.
+        let pinned_version = crate::transport::provision::HelperPin::builtin().version;
+        let h = &l["android"][1]["helper"];
+        assert_eq!(h["installed"], pinned_version.as_str(), "{h}");
+        assert_eq!(h["pinned"], pinned_version.as_str(), "{h}");
+        assert_eq!(h["test_installed"], true, "{h}");
+        assert_eq!(h["up_to_date"], true, "{h}");
 
         a.end_session(Some("emu-1"), false).await.unwrap();
         let l = b.list_devices().await.unwrap();

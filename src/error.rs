@@ -31,6 +31,11 @@ pub mod code {
     pub const HELPER_DOWNLOAD_FAILED: &str = "helper_download_failed";
     /// A downloaded UiA2 helper APK did not match its pinned SHA-256.
     pub const HELPER_CHECKSUM_MISMATCH: &str = "helper_checksum_mismatch";
+    /// The UiA2 helper settings in the config are invalid (version without
+    /// hashes, malformed hash, only one local APK, unreadable local APK).
+    pub const HELPER_CONFIG_INVALID: &str = "helper_config_invalid";
+    /// An external command (adb, iproxy, …) did not finish in time.
+    pub const COMMAND_TIMED_OUT: &str = "command_timed_out";
     pub const SESSION_LOST: &str = "session_lost";
     pub const UNSUPPORTED_ROUTE: &str = "unsupported_route";
     pub const COMMAND_FAILED: &str = "command_failed";

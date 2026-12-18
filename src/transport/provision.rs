@@ -57,11 +57,24 @@ impl HelperPin {
         let mut pin = Self::builtin();
         if let Some(v) = &cfg.helper_version {
             let v = v.trim().trim_start_matches('v').to_string();
+            // It becomes a URL segment and a cache directory name.
+            if v.is_empty()
+                || v.starts_with('.')
+                || !v
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            {
+                return Err(ToolError::transport(
+                    code::HELPER_CONFIG_INVALID,
+                    format!("android.helper_version = {v:?} is not a release version"),
+                )
+                .with_hint("Use the release version without the leading \"v\", e.g. \"10.6.6\"."));
+            }
             if v != pin.version
                 && (cfg.helper_server_sha256.is_none() || cfg.helper_test_sha256.is_none())
             {
                 return Err(ToolError::transport(
-                    code::HELPER_INSTALL_FAILED,
+                    code::HELPER_CONFIG_INVALID,
                     format!(
                         "android.helper_version = {v:?} is set without the SHA-256 hashes of that release"
                     ),
@@ -75,10 +88,10 @@ impl HelperPin {
             pin.version = v;
         }
         if let Some(h) = &cfg.helper_server_sha256 {
-            pin.server_sha256 = h.trim().to_ascii_lowercase();
+            pin.server_sha256 = sha256_setting("helper_server_sha256", h)?;
         }
         if let Some(h) = &cfg.helper_test_sha256 {
-            pin.test_sha256 = h.trim().to_ascii_lowercase();
+            pin.test_sha256 = sha256_setting("helper_test_sha256", h)?;
         }
         Ok(pin)
     }
@@ -87,6 +100,19 @@ impl HelperPin {
     pub fn server_asset(&self) -> String {
         format!("appium-uiautomator2-server-v{}.apk", self.version)
     }
+}
+
+/// A configured SHA-256: 64 hex digits (any case), returned lowercased.
+fn sha256_setting(key: &str, value: &str) -> Result<String> {
+    let v = value.trim().to_ascii_lowercase();
+    if v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(v);
+    }
+    Err(ToolError::transport(
+        code::HELPER_CONFIG_INVALID,
+        format!("android.{key} = {value:?} is not a SHA-256 (64 hex digits)"),
+    )
+    .with_hint("Copy the hash exactly as `ci/fetch-pinned.sh uia2-hashes` prints it."))
 }
 
 fn parse_pin(text: &str) -> Option<HelperPin> {
@@ -105,15 +131,27 @@ fn parse_pin(text: &str) -> Option<HelperPin> {
 }
 
 /// `$XDG_CACHE_HOME/agentic-app-tester/uia2`, else
-/// `~/.cache/agentic-app-tester/uia2`.
-pub fn default_cache_dir() -> PathBuf {
+/// `~/.cache/agentic-app-tester/uia2`. `None` without either variable: there
+/// is deliberately no fallback to the shared temp directory, where another
+/// local user could swap an APK between the hash check and the install.
+pub fn default_cache_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("agentic-app-tester").join("uia2")
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })?;
+    Some(base.join("agentic-app-tester").join("uia2"))
 }
+
+/// Largest APK accepted from a download (the real ones are a few MB).
+pub const MAX_APK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Temporary files older than this in the cache are leftovers of a crashed
+/// download and are removed.
+const STALE_PART_AGE: Duration = Duration::from_secs(3600);
 
 pub fn sha256_hex(data: &[u8]) -> String {
     Sha256::digest(data)
@@ -206,11 +244,21 @@ pub struct Provisioner<'a> {
 }
 
 impl Provisioner<'_> {
-    fn cache_dir(&self) -> PathBuf {
+    fn cache_dir(&self) -> Result<PathBuf> {
         self.cfg
             .helper_cache_dir
             .clone()
-            .unwrap_or_else(default_cache_dir)
+            .or_else(default_cache_dir)
+            .ok_or_else(|| {
+                ToolError::transport(
+                    code::HELPER_CONFIG_INVALID,
+                    "no cache directory for the UiA2 helper download: neither XDG_CACHE_HOME nor HOME is set",
+                )
+                .with_hint(
+                    "Set android.helper_cache_dir to a private directory, or use offline mode \
+                     (android.server_apk and android.test_apk).",
+                )
+            })
     }
 
     /// Makes sure the pinned UiA2 helper is installed on `serial`.
@@ -323,7 +371,7 @@ impl Provisioner<'_> {
                 }))
             }
             _ => Err(ToolError::transport(
-                code::HELPER_INSTALL_FAILED,
+                code::HELPER_CONFIG_INVALID,
                 "only one of android.server_apk / android.test_apk is set",
             )
             .with_hint(
@@ -335,14 +383,9 @@ impl Provisioner<'_> {
 
     /// Returns the pinned APKs from the cache, downloading what is missing.
     async fn fetch(&self, pin: &HelperPin) -> Result<Apks> {
-        let dir = self.cache_dir().join(&pin.version);
-        tokio::fs::create_dir_all(&dir).await.map_err(|e| {
-            ToolError::transport(
-                code::HELPER_DOWNLOAD_FAILED,
-                format!("creating the UiA2 helper cache {}: {e}", dir.display()),
-            )
-            .with_hint("Set android.helper_cache_dir to a writable directory.")
-        })?;
+        let dir = self.cache_dir()?.join(&pin.version);
+        create_private_dir(&dir).await?;
+        remove_stale_parts(&dir).await;
         let server = dir.join(pin.server_asset());
         let test = dir.join(TEST_ASSET);
         self.fetch_one(pin, &pin.server_asset(), &pin.server_sha256, &server)
@@ -370,29 +413,7 @@ impl Provisioner<'_> {
             pin.version
         );
         tracing::info!(%url, "downloading the UiA2 helper");
-        let failed = |e: String| {
-            ToolError::transport(
-                code::HELPER_DOWNLOAD_FAILED,
-                format!("downloading {url}: {e}"),
-            )
-            .with_hint(
-                "Check network access to GitHub (or set android.helper_release_url to a mirror), \
-                 or use offline mode: download both APKs (`ci/fetch-pinned.sh uia2 <dir>`) and set \
-                 android.server_apk and android.test_apk.",
-            )
-        };
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(300))
-            .build()
-            .map_err(|e| failed(e.to_string()))?;
-        let resp = http
-            .get(&url)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| failed(e.to_string()))?;
-        let data = resp.bytes().await.map_err(|e| failed(e.to_string()))?;
+        let data = download(&url, MAX_APK_BYTES).await?;
         let got = sha256_hex(&data);
         if got != want {
             return Err(ToolError::transport(
@@ -407,8 +428,11 @@ impl Provisioner<'_> {
                  corrupted or tampered with (check proxies / helper_release_url).",
             ));
         }
-        // Write then rename, so a concurrent server never sees a partial file.
-        let tmp = dest.with_extension(format!("{}.part", std::process::id()));
+        // Write a uniquely named temporary file, then rename it into place,
+        // so neither another server process nor a concurrent download in
+        // this one (two devices at once) ever sees or clobbers a partial
+        // file. Readers re-verify the hash anyway.
+        let tmp = part_path(dest);
         let write = async {
             tokio::fs::write(&tmp, &data).await?;
             tokio::fs::rename(&tmp, dest).await
@@ -442,7 +466,7 @@ impl Provisioner<'_> {
             .await
         {
             Ok(o) => o,
-            Err(e) if e.message.contains("timed out") => {
+            Err(e) if e.code == code::COMMAND_TIMED_OUT => {
                 return Err(ToolError::transport(
                     code::HELPER_INSTALL_FAILED,
                     format!(
@@ -466,10 +490,120 @@ impl Provisioner<'_> {
     }
 }
 
+fn download_error(url: &str, e: impl std::fmt::Display) -> ToolError {
+    ToolError::transport(
+        code::HELPER_DOWNLOAD_FAILED,
+        format!("downloading {url}: {e}"),
+    )
+    .with_hint(
+        "Check network access to GitHub (or set android.helper_release_url to a mirror), \
+         or use offline mode: download both APKs (`ci/fetch-pinned.sh uia2 <dir>`) and set \
+         android.server_apk and android.test_apk.",
+    )
+}
+
+/// GETs `url` into memory, refusing bodies larger than `limit` bytes (checked
+/// against `Content-Length` up front and while streaming).
+pub async fn download(url: &str, limit: u64) -> Result<Vec<u8>> {
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| download_error(url, e))?;
+    let mut resp = http
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| download_error(url, e))?;
+    let too_large = || {
+        download_error(
+            url,
+            format!("larger than the {limit}-byte limit for an APK"),
+        )
+    };
+    if resp.content_length().is_some_and(|n| n > limit) {
+        return Err(too_large());
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| download_error(url, e))? {
+        if (data.len() + chunk.len()) as u64 > limit {
+            return Err(too_large());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+/// A temporary path next to `dest`, unique per process and per call.
+fn part_path(dest: &Path) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    dest.with_file_name(format!(".{name}.{}.{n}.part", std::process::id()))
+}
+
+/// Deletes `*.part` files older than `STALE_PART_AGE` (crashed downloads).
+/// Younger ones may belong to a download in progress in another process.
+async fn remove_stale_parts(dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(e)) = entries.next_entry().await {
+        if !e.file_name().to_string_lossy().ends_with(".part") {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .await
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_PART_AGE);
+        if old {
+            let _ = tokio::fs::remove_file(e.path()).await;
+        }
+    }
+}
+
+/// Creates the cache directory (owner-only on Unix) and refuses one that
+/// other users can write to, since the APKs in it are installed after their
+/// hash was checked.
+async fn create_private_dir(dir: &Path) -> Result<()> {
+    let failed = |e: String| {
+        ToolError::transport(
+            code::HELPER_DOWNLOAD_FAILED,
+            format!("UiA2 helper cache {}: {e}", dir.display()),
+        )
+        .with_hint("Set android.helper_cache_dir to a private, writable directory.")
+    };
+    let mut b = tokio::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    b.mode(0o700);
+    b.create(dir).await.map_err(|e| failed(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = tokio::fs::metadata(dir)
+            .await
+            .map_err(|e| failed(e.to_string()))?
+            .permissions()
+            .mode();
+        if mode & 0o022 != 0 {
+            return Err(failed(format!(
+                "is writable by other users (mode {:o}); refusing to install APKs from it",
+                mode & 0o777
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn read(path: &Path) -> Result<Vec<u8>> {
     tokio::fs::read(path).await.map_err(|e| {
         ToolError::transport(
-            code::HELPER_INSTALL_FAILED,
+            code::HELPER_CONFIG_INVALID,
             format!("reading {}: {e}", path.display()),
         )
         .with_hint("Fix android.server_apk / android.test_apk, or unset both to download the pinned release.")
@@ -682,16 +816,98 @@ mod tests {
         let e = HelperPin::from_config(&cfg).unwrap_err();
         assert!(e.is_transport());
         assert!(e.hint.unwrap().contains("helper_server_sha256"));
+        assert_eq!(e.code, code::HELPER_CONFIG_INVALID);
         let cfg = AndroidConfig {
-            helper_server_sha256: Some("AA".into()),
-            helper_test_sha256: Some("bb".into()),
+            helper_server_sha256: Some(format!(" {} ", "AB".repeat(32))),
+            helper_test_sha256: Some("cd".repeat(32)),
             ..cfg
         };
         let p = HelperPin::from_config(&cfg).unwrap();
         assert_eq!(
             (p.version.as_str(), p.server_sha256.as_str()),
-            ("11.0.0", "aa")
+            ("11.0.0", "ab".repeat(32).as_str())
         );
+    }
+
+    #[test]
+    fn malformed_settings_are_config_errors() {
+        let good = "ab".repeat(32);
+        for (version, server, test) in [
+            (None, "abc", good.as_str()),             // truncated
+            (None, good.as_str(), &*"zz".repeat(32)), // not hex
+            (Some("../../etc"), good.as_str(), good.as_str()),
+            (Some(""), good.as_str(), good.as_str()),
+        ] {
+            let cfg = AndroidConfig {
+                helper_version: version.map(String::from),
+                helper_server_sha256: Some(server.into()),
+                helper_test_sha256: Some(test.into()),
+                ..Default::default()
+            };
+            let e = HelperPin::from_config(&cfg).unwrap_err();
+            assert_eq!(
+                e.code,
+                code::HELPER_CONFIG_INVALID,
+                "{version:?} {server} {test}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_apk_mistakes_are_config_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let only_one = AndroidConfig {
+            server_apk: Some(dir.path().join("s.apk")),
+            ..Default::default()
+        };
+        let missing = AndroidConfig {
+            server_apk: Some(dir.path().join("nope.apk")),
+            test_apk: Some(dir.path().join("nope2.apk")),
+            ..Default::default()
+        };
+        for cfg in [only_one, missing] {
+            let r = device(None, false, None);
+            let e = ensure(&r, &cfg).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.code),
+                (ErrorKind::Transport, code::HELPER_CONFIG_INVALID)
+            );
+            assert!(r.lines().is_empty(), "nothing touched the device");
+        }
+    }
+
+    #[tokio::test]
+    async fn install_timeout_points_at_the_confirmation_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cached_cfg(dir.path());
+        let r = FakeRunner::new(|c| {
+            if c.args.iter().any(|a| a == "install") {
+                Err(ToolError::transport(
+                    code::COMMAND_TIMED_OUT,
+                    "`adb install` timed out after 120s",
+                ))
+            } else {
+                Ok(Output::ok(""))
+            }
+        });
+        let e = ensure(&r, &cfg).await.unwrap_err();
+        assert_eq!(e.code, code::HELPER_INSTALL_FAILED);
+        assert!(e.hint.unwrap().contains("confirmation"));
+
+        // Any other runner error passes through unchanged, even if its
+        // message mentions a timeout.
+        let r = FakeRunner::new(|c| {
+            if c.args.iter().any(|a| a == "install") {
+                Err(ToolError::transport(
+                    code::COMMAND_FAILED,
+                    "device timed out",
+                ))
+            } else {
+                Ok(Output::ok(""))
+            }
+        });
+        let e = ensure(&r, &cfg).await.unwrap_err();
+        assert_eq!(e.code, code::COMMAND_FAILED);
     }
 
     #[test]
@@ -950,6 +1166,91 @@ mod tests {
         ensure(&r, &cfg).await.unwrap();
         assert_eq!(m.received_requests().await.unwrap().len(), 3);
         assert_eq!(std::fs::read(cached.join(TEST_ASSET)).unwrap(), TEST);
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_in_one_process_do_not_collide() {
+        let m = release(SERVER, TEST).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = download_cfg(dir.path(), &m.uri());
+        let (r1, r2, r3) = (
+            device(None, false, None),
+            device(None, false, None),
+            device(None, false, None),
+        );
+        let (a, b, c) = tokio::join!(ensure(&r1, &cfg), ensure(&r2, &cfg), ensure(&r3, &cfg));
+        for o in [a, b, c] {
+            assert!(o.unwrap().installed);
+        }
+        let cached = dir.path().join("9.9.9");
+        let names: Vec<_> = std::fs::read_dir(&cached)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(std::fs::read(cached.join(TEST_ASSET)).unwrap(), TEST);
+    }
+
+    #[tokio::test]
+    async fn stale_partial_downloads_are_removed() {
+        let m = release(SERVER, TEST).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cached = dir.path().join("9.9.9");
+        std::fs::create_dir_all(&cached).unwrap();
+        let (old, fresh) = (cached.join(".x.1.0.part"), cached.join(".x.2.0.part"));
+        std::fs::write(&old, b"half").unwrap();
+        std::fs::write(&fresh, b"half").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * STALE_PART_AGE)
+            .unwrap();
+        ensure(
+            &device(None, false, None),
+            &download_cfg(dir.path(), &m.uri()),
+        )
+        .await
+        .unwrap();
+        assert!(!old.exists(), "crashed download removed");
+        assert!(fresh.exists(), "possibly in-progress download kept");
+    }
+
+    #[tokio::test]
+    async fn oversized_download_is_refused() {
+        let m = release(SERVER, TEST).await;
+        let url = format!("{}/v9.9.9/{TEST_ASSET}", m.uri());
+        assert_eq!(download(&url, TEST.len() as u64).await.unwrap(), TEST);
+        let e = download(&url, TEST.len() as u64 - 1).await.unwrap_err();
+        assert_eq!(e.code, code::HELPER_DOWNLOAD_FAILED);
+        assert!(e.message.contains("limit"), "{}", e.message);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_is_private_and_a_shared_one_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = release(SERVER, TEST).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = download_cfg(dir.path(), &m.uri());
+        ensure(&device(None, false, None), &cfg).await.unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.path().join("9.9.9")), 0o700);
+
+        std::fs::set_permissions(
+            dir.path().join("9.9.9"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        let r = device(None, false, None);
+        let e = ensure(&r, &cfg).await.unwrap_err();
+        assert_eq!(e.code, code::HELPER_DOWNLOAD_FAILED);
+        assert!(
+            e.message.contains("writable by other users"),
+            "{}",
+            e.message
+        );
+        assert!(installs(&r).is_empty());
     }
 
     #[tokio::test]

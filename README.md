@@ -81,7 +81,10 @@ see [Credits](#credits)).
 `ci/fetch-pinned.sh` sources it, so they cannot drift. The APKs are downloaded once from the upstream release
 (`v<version>`) into `~/.cache/agentic-app-tester/uia2/<version>/` (`$XDG_CACHE_HOME` is honoured;
 `android.helper_cache_dir` overrides it), verified, and reused offline afterwards. A file whose hash does not
-match is refused (`helper_checksum_mismatch`) and never installed.
+match is refused (`helper_checksum_mismatch`) and never installed. The version directory is created
+owner-only, and one that other users can write to is refused; without `XDG_CACHE_HOME` or `HOME` there is no
+shared temp-dir fallback (set `helper_cache_dir`). Downloads go to a uniquely named temporary file that is
+renamed into place, so concurrent servers and sessions share the cache safely, and are capped at 64 MiB.
 
 **Bumping the pinned version:** set `UIA2_VERSION` in `src/transport/uia2_pin.env`, run
 `ci/fetch-pinned.sh uia2-hashes`, paste the two hashes it prints into the same file, then run the Android E2E
@@ -281,7 +284,9 @@ Button label="Log in" id=login_button [40,600 1000x120] {clickable}
   - `kind: "transport"` means the plumbing broke: the forward dropped, the helper crashed or is not installed,
     WDA is unsigned or unreachable, adb/iproxy/bt-kbd is missing, or the keyboard is not connected
     (`helper_unreachable`, `helper_start_failed`, `helper_install_failed`, `helper_download_failed`,
-    `helper_checksum_mismatch`, `session_lost`, `command_failed`, `keyboard_not_connected`, …). Recover with `end_session` then `start_session`. Do not blame the app.
+    `helper_checksum_mismatch`, `session_lost`, `command_failed`, `command_timed_out`, `keyboard_not_connected`,
+    …). Recover with `end_session` then `start_session`. Do not blame the app. `helper_config_invalid` means
+    the `android.helper_*` / `server_apk` / `test_apk` settings are wrong: fix the config first.
   - `kind: "app"` means the device answered, but the request failed against the app: `no_such_element`,
     `stale_element`, `app_crashed`, `unlock_failed` (wrong PIN?), `invalid_argument`, `no_session`. Re-read
     the UI, relaunch the app, or fix the arguments.

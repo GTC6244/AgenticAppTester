@@ -211,7 +211,7 @@ impl CommandRunner for SystemRunner {
             .await
             .map_err(|_| {
                 ToolError::transport(
-                    code::COMMAND_FAILED,
+                    code::COMMAND_TIMED_OUT,
                     format!("`{}` timed out after {:?}", cmd.display(), self.timeout),
                 )
             })?
