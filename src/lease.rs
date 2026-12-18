@@ -86,7 +86,7 @@ fn io_err(what: &str, path: &Path, e: std::io::Error) -> ToolError {
 /// Turns a device id into a safe file name. The encoding is injective (every
 /// byte outside `[A-Za-z0-9.-]` becomes `%XX`), so two distinct ids never
 /// share a lock file.
-fn file_name(id: &str) -> String {
+pub(crate) fn file_name(id: &str) -> String {
     let mut out = String::with_capacity(id.len());
     for b in id.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.') {
@@ -135,7 +135,7 @@ impl Drop for Held {
 
 /// Reads a record. Records drive cleanup (adb forwards are removed, recorded
 /// processes are signalled), so one written by another user is ignored.
-fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let file = File::open(path).ok()?;
     #[cfg(unix)]
     {

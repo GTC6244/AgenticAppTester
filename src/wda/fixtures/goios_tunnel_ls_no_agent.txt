@@ -1,0 +1,2 @@
+{"time":"2026-12-17T22:35:59.323955-05:00","level":"WARN","msg":"go-ios agent is not running. You might need to start it with 'ios tunnel start' for ios17+. Use ENABLE_GO_IOS_AGENT=user for userspace tunnel or ENABLE_GO_IOS_AGENT=kernel for kernel tunnel for the experimental daemon mode."}
+{"time":"2026-12-17T22:35:59.326677-05:00","level":"ERROR","msg":"failed to get tunnel infos","err":"TunnelInfoForDevice: failed to get tunnel info: Get \"http://127.0.0.1:60105/tunnels\": dial tcp 127.0.0.1:60105: connect: connection refused"}

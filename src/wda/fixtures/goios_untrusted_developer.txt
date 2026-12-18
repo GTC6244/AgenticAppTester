@@ -1,0 +1,2 @@
+{"time":"2026-12-17T22:41:02.118934-05:00","level":"INFO","msg":"Running wda","bundleid":"com.example.WebDriverAgentRunner.xctrunner","testbundleid":"com.example.WebDriverAgentRunner.xctrunner","xctestconfig":"WebDriverAgentRunner.xctest"}
+{"time":"2026-12-17T22:41:03.502211-05:00","level":"ERROR","msg":"Failed running WDA","error":"runXUITestWithBundleIdsXcode15Ctx: cannot start test runner: Request to launch com.example.WebDriverAgentRunner.xctrunner failed. The application could not be launched because the Developer App Certificate is not trusted."}

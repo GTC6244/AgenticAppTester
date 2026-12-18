@@ -1,23 +1,31 @@
 //! Process execution behind a trait so every adb / iproxy / bt-kbd call can be
 //! faked in tests.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 
 use crate::error::{Result, ToolError, code};
 
 /// A command to run. When `sensitive` is set (e.g. it carries a PIN in its
 /// arguments or stdin) its `Debug` output and logs show only the program.
+/// `env` values are never shown (they may carry secrets such as a P12
+/// password), only their names.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Cmd {
     pub program: String,
     pub args: Vec<String>,
     pub stdin: Option<String>,
     pub sensitive: bool,
+    /// Extra environment variables for the child.
+    pub env: Vec<(String, String)>,
+    /// Overrides the runner's default timeout for `run`.
+    pub timeout: Option<Duration>,
     /// Streaming command (e.g. a syslog tail): read its stdout for at most
     /// this long, then stop it and return what it printed (status 0).
     pub capture: Option<Capture>,
@@ -43,8 +51,20 @@ impl Cmd {
             args: args.into_iter().map(Into::into).collect(),
             stdin: None,
             sensitive: false,
+            env: Vec::new(),
+            timeout: None,
             capture: None,
         }
+    }
+
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn timeout(mut self, t: Duration) -> Self {
+        self.timeout = Some(t);
+        self
     }
 
     /// Runs the command as a stream: see [`Capture`].
@@ -116,6 +136,51 @@ impl Output {
     }
 }
 
+/// The last lines a background child wrote to stdout/stderr, kept so that a
+/// failed launch can say why it failed.
+#[derive(Debug)]
+pub struct OutputRing {
+    lines: VecDeque<String>,
+    cap: usize,
+}
+
+impl OutputRing {
+    /// Longest line kept (longer lines are cut, xcodebuild prints huge ones).
+    const MAX_LINE: usize = 600;
+
+    pub fn new(cap: usize) -> Self {
+        Self {
+            lines: VecDeque::with_capacity(cap.min(64)),
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn push(&mut self, line: &str) {
+        let mut line = line.trim_end().to_string();
+        if line.len() > Self::MAX_LINE {
+            let mut end = Self::MAX_LINE;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+            line.push('…');
+        }
+        if self.lines.len() == self.cap {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+    }
+
+    pub fn text(&self) -> String {
+        self.lines.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
+pub type SharedRing = Arc<Mutex<OutputRing>>;
+
+/// Lines kept per background child.
+pub const RING_LINES: usize = 200;
+
 /// A long-running child (helper instrumentation, port forwarder, WDA launch).
 pub trait Background: Send + Sync {
     fn description(&self) -> String;
@@ -123,6 +188,14 @@ pub trait Background: Send + Sync {
     fn kill(&mut self);
     /// OS process id, if known (recorded in leases for crash cleanup).
     fn pid(&self) -> Option<u32> {
+        None
+    }
+    /// The last lines of its stdout/stderr (interleaved).
+    fn output(&self) -> String {
+        String::new()
+    }
+    /// The exit code once it has exited (-1 if killed by a signal).
+    fn exit_status(&mut self) -> Option<i32> {
         None
     }
 }
@@ -192,6 +265,7 @@ impl CommandRunner for SystemRunner {
         let mut command = tokio::process::Command::new(&cmd.program);
         command
             .args(&cmd.args)
+            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
             .stdin(if cmd.stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -200,6 +274,22 @@ impl CommandRunner for SystemRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Input on stdin (a passcode, a keychain password) must be read from
+        // stdin. Some tools (`security unlock-keychain`) read /dev/tty
+        // instead whenever there is a controlling terminal, and would block
+        // on a prompt there. A new session has none.
+        #[cfg(unix)]
+        if cmd.stdin.is_some() {
+            // SAFETY: setsid is async-signal-safe and touches no memory.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = command.spawn().map_err(|e| spawn_error(cmd, e))?;
         if let (Some(input), Some(mut pipe)) = (&cmd.stdin, child.stdin.take()) {
             pipe.write_all(input.as_bytes())
@@ -207,12 +297,13 @@ impl CommandRunner for SystemRunner {
                 .map_err(|e| ToolError::transport(code::COMMAND_FAILED, e.to_string()))?;
             drop(pipe);
         }
-        let out = tokio::time::timeout(self.timeout, child.wait_with_output())
+        let limit = cmd.timeout.unwrap_or(self.timeout);
+        let out = tokio::time::timeout(limit, child.wait_with_output())
             .await
             .map_err(|_| {
                 ToolError::transport(
                     code::COMMAND_TIMED_OUT,
-                    format!("`{}` timed out after {:?}", cmd.display(), self.timeout),
+                    format!("`{}` timed out after {limit:?}", cmd.display()),
                 )
             })?
             .map_err(|e| ToolError::transport(code::COMMAND_FAILED, e.to_string()))?;
@@ -225,34 +316,54 @@ impl CommandRunner for SystemRunner {
 
     async fn spawn(&self, cmd: &Cmd) -> Result<Box<dyn Background>> {
         tracing::info!(command = %cmd.display(), "spawn background process");
-        let child = tokio::process::Command::new(&cmd.program)
+        let mut child = tokio::process::Command::new(&cmd.program)
             .args(&cmd.args)
+            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| spawn_error(cmd, e))?;
+        let ring: SharedRing = Arc::new(Mutex::new(OutputRing::new(RING_LINES)));
+        if let Some(out) = child.stdout.take() {
+            drain(out, ring.clone());
+        }
+        if let Some(err) = child.stderr.take() {
+            drain(err, ring.clone());
+        }
         Ok(Box::new(SystemChild {
             desc: cmd.display(),
             child,
+            ring,
         }))
     }
+}
+
+/// Copies a child's output into its ring buffer until EOF. Reading keeps the
+/// pipe drained, so a chatty child (xcodebuild) never blocks on a full pipe.
+fn drain(pipe: impl AsyncRead + Unpin + Send + 'static, ring: SharedRing) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(pipe).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            ring.lock().unwrap_or_else(|p| p.into_inner()).push(&line);
+        }
+    });
 }
 
 /// Reads a streaming command's stdout for `c.window` (or until a line
 /// containing `c.until`), then kills it.
 async fn capture(cmd: &Cmd, c: &Capture) -> Result<Output> {
-    use tokio::io::AsyncBufReadExt;
     let mut child = tokio::process::Command::new(&cmd.program)
         .args(&cmd.args)
+        .envs(cmd.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| spawn_error(cmd, e))?;
-    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
     let mut out = String::new();
     let deadline = tokio::time::Instant::now() + c.window;
     while let Ok(Ok(Some(line))) = tokio::time::timeout_at(deadline, lines.next_line()).await {
@@ -270,6 +381,7 @@ async fn capture(cmd: &Cmd, c: &Capture) -> Result<Output> {
 struct SystemChild {
     desc: String,
     child: tokio::process::Child,
+    ring: SharedRing,
 }
 
 impl Background for SystemChild {
@@ -284,6 +396,17 @@ impl Background for SystemChild {
     fn pid(&self) -> Option<u32> {
         self.child.id()
     }
+
+    fn output(&self) -> String {
+        self.ring.lock().unwrap_or_else(|p| p.into_inner()).text()
+    }
+
+    fn exit_status(&mut self) -> Option<i32> {
+        match self.child.try_wait() {
+            Ok(Some(s)) => Some(s.code().unwrap_or(-1)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -294,6 +417,8 @@ pub mod fake {
     use std::sync::{Arc, Mutex};
 
     type Responder = dyn Fn(&Cmd) -> Result<Output> + Send + Sync;
+    /// What a spawned fake child "printed", and its exit code if it exited.
+    type SpawnScript = dyn Fn(&Cmd) -> (String, Option<i32>) + Send + Sync;
     type Hold = dyn Fn(&Cmd) -> bool + Send + Sync;
 
     #[derive(Clone)]
@@ -302,6 +427,7 @@ pub mod fake {
         pub spawns: Arc<Mutex<Vec<Cmd>>>,
         pub killed: Arc<Mutex<Vec<String>>>,
         responder: Arc<Responder>,
+        spawn_script: Arc<SpawnScript>,
         hold: Option<Arc<Hold>>,
     }
 
@@ -318,6 +444,7 @@ pub mod fake {
                 spawns: Default::default(),
                 killed: Default::default(),
                 responder: Arc::new(f),
+                spawn_script: Arc::new(|_| (String::new(), None)),
                 hold: None,
             }
         }
@@ -343,6 +470,7 @@ pub mod fake {
                 spawns: self.spawns.clone(),
                 killed: self.killed.clone(),
                 hold: self.hold.clone(),
+                spawn_script: self.spawn_script.clone(),
                 responder: Arc::new(move |c| {
                     let a = c.args.join(" ");
                     if a.ends_with(&format!("dumpsys package {UIA2_SERVER_PKG}")) {
@@ -354,6 +482,15 @@ pub mod fake {
                     }
                 }),
             }
+        }
+
+        /// Scripts the output (and exit) of spawned children.
+        pub fn with_spawn(
+            mut self,
+            f: impl Fn(&Cmd) -> (String, Option<i32>) + Send + Sync + 'static,
+        ) -> Self {
+            self.spawn_script = Arc::new(f);
+            self
         }
 
         /// Each run as "program arg1 arg2 ..." (unredacted, for assertions).
@@ -390,6 +527,8 @@ pub mod fake {
         desc: String,
         pid: u32,
         killed: Arc<Mutex<Vec<String>>>,
+        output: String,
+        exit: Option<i32>,
     }
 
     static NEXT_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60_000);
@@ -403,6 +542,12 @@ pub mod fake {
         }
         fn pid(&self) -> Option<u32> {
             Some(self.pid)
+        }
+        fn output(&self) -> String {
+            self.output.clone()
+        }
+        fn exit_status(&mut self) -> Option<i32> {
+            self.exit
         }
     }
 
@@ -420,10 +565,13 @@ pub mod fake {
 
         async fn spawn(&self, cmd: &Cmd) -> Result<Box<dyn Background>> {
             self.spawns.lock().unwrap().push(cmd.clone());
+            let (output, exit) = (self.spawn_script)(cmd);
             Ok(Box::new(FakeChild {
                 desc: cmd.display(),
                 pid: NEXT_PID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 killed: self.killed.clone(),
+                output,
+                exit,
             }))
         }
     }
@@ -432,6 +580,22 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Commands given stdin run without a controlling terminal, so tools
+    /// that prefer /dev/tty (`security unlock-keychain`) read stdin instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_commands_have_no_controlling_terminal() {
+        let r = SystemRunner::default();
+        let script = "read line; if (exec 3</dev/tty) 2>/dev/null; then echo tty; else echo no-tty; fi; \
+                      echo \"got $line\"";
+        let out = r
+            .run(&Cmd::new("sh", ["-c", script]).stdin("secret\n").sensitive())
+            .await
+            .unwrap();
+        let lines: Vec<&str> = out.stdout.lines().map(str::trim).collect();
+        assert_eq!(lines, ["no-tty", "got secret"], "{}", out.stdout);
+    }
 
     #[test]
     fn sensitive_commands_are_redacted_in_debug() {
@@ -451,6 +615,45 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!e.message.contains("1234"), "{}", e.message);
+    }
+
+    #[test]
+    fn env_values_are_never_displayed() {
+        let c = Cmd::new("ios", ["ui", "install"]).env("P12_PASSWORD", "hunter2");
+        assert!(!format!("{c:?}").contains("hunter2"));
+        assert!(!c.display().contains("hunter2"));
+    }
+
+    #[test]
+    fn ring_keeps_the_last_lines() {
+        let mut r = OutputRing::new(2);
+        for l in ["a", "b", "c"] {
+            r.push(l);
+        }
+        assert_eq!(r.text(), "b\nc");
+        r.push(&"x".repeat(2000));
+        assert!(r.text().len() < 700);
+    }
+
+    #[tokio::test]
+    async fn system_runner_captures_background_output_and_env() {
+        let mut child = SystemRunner::default()
+            .spawn(
+                &Cmd::new("sh", ["-c", "echo out $AAT_T; echo err >&2; exit 3"]).env("AAT_T", "v1"),
+            )
+            .await
+            .unwrap();
+        let mut status = None;
+        for _ in 0..200 {
+            status = child.exit_status();
+            if status.is_some() && child.output().contains("err") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status, Some(3));
+        let out = child.output();
+        assert!(out.contains("out v1") && out.contains("err"), "{out}");
     }
 
     #[tokio::test]

@@ -1,0 +1,2 @@
+/src/WebDriverAgent/WebDriverAgent.xcodeproj: error: No signing certificate "iOS Development" found: No "iOS Development" signing certificate matching team ID "ZZZZZZZZZZ" with a private key was found. (in target 'WebDriverAgentLib' from project 'WebDriverAgent')
+** TEST BUILD FAILED **

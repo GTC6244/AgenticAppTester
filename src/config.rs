@@ -196,7 +196,8 @@ impl LeaseConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IosWake {
-    /// `bt-kbd key space` (default).
+    /// The ESP32 keyboard: `ios.unlock_wake_key` then `ios.unlock_prompt_key`
+    /// (default). The name is kept for existing configs.
     #[default]
     KeySpace,
     /// WebDriverAgent `POST /wda/unlock` (falls back to key space on error).
@@ -224,8 +225,32 @@ pub struct IosConfig {
     pub bt_kbd_port: Option<String>,
     /// `--timeout` passed to `bt-kbd type`.
     pub bt_kbd_timeout_secs: u64,
+    /// Pause after typing the passcode, before the lock state is checked.
     pub unlock_step_delay_ms: u64,
+    /// Pause after waking the screen and after bringing up the passcode
+    /// entry, so the first digit is not lost to the animation.
+    pub unlock_settle_ms: u64,
+    /// Pause between passcode keystrokes.
+    pub unlock_key_delay_ms: u64,
+    /// How long to keep checking for the phone to report unlocked.
+    pub unlock_verify_timeout_secs: u64,
+    /// After a failed passcode entry (automatic or `unlock_device`), how long
+    /// no server process types the passcode on that device again (unless the
+    /// phone is seen unlocked first). 0 = until then. After
+    /// `crate::unlock::guard::MAX_TOTAL_FAILURES` failures without an unlock
+    /// the cooldown no longer applies. Kept in `<lease.state_dir>/unlock/`.
+    pub unlock_failure_cooldown_mins: u64,
+    /// `bt-kbd key` that wakes the screen: "esc" (default) or a lowercase
+    /// letter. Space, arrows, Tab, Return and backspace are refused (they can
+    /// open lock-screen apps such as Camera), and so are digits (one would
+    /// become part of the passcode if the entry were already up).
+    pub unlock_wake_key: String,
+    /// `bt-kbd key` that brings up the passcode entry after waking (same
+    /// rules; default "a", which a numeric passcode field ignores). "" = none.
+    pub unlock_prompt_key: String,
     pub wake: IosWake,
+    /// Automatic WebDriverAgent build / signing / launch (`[ios.wda]`).
+    pub wda: WdaConfig,
 }
 
 impl Default for IosConfig {
@@ -243,8 +268,160 @@ impl Default for IosConfig {
             bt_kbd_port: None,
             bt_kbd_timeout_secs: 10,
             unlock_step_delay_ms: 500,
+            unlock_settle_ms: 1500,
+            unlock_key_delay_ms: 200,
+            unlock_verify_timeout_secs: 5,
+            unlock_failure_cooldown_mins: 60,
+            unlock_wake_key: crate::unlock::esp32::DEFAULT_WAKE_KEY.into(),
+            unlock_prompt_key: crate::unlock::esp32::DEFAULT_PROMPT_KEY.into(),
             wake: IosWake::KeySpace,
+            wda: WdaConfig::default(),
         }
+    }
+}
+
+/// Which backend provisions WebDriverAgent (see `crate::wda`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WdaBackend {
+    /// `xcodebuild` on macOS unless `ios.wda_launch_command` is set; else `none`.
+    #[default]
+    Auto,
+    /// No provisioning: WDA is started by hand or by `ios.wda_launch_command`.
+    None,
+    /// `xcodebuild build-for-testing` once, then `test-without-building` (macOS).
+    Xcodebuild,
+    /// go-ios: `ios ui install` (P12 + .mobileprovision), then `ios runwda`.
+    GoIos,
+}
+
+/// WebDriverAgent version this release is tested with.
+pub const WDA_VERSION: &str = "v16.15.3";
+/// SHA-256 of GitHub's source tarball for [`WDA_VERSION`].
+pub const WDA_SOURCE_SHA256: &str =
+    "a232b9faaa47e33d5348dea362910a772ebf6f3b405d2a680ba9d488e30266e5";
+
+/// `[ios.wda]`: WebDriverAgent provisioning. Secrets are never stored here,
+/// only the names of the environment variables that hold them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WdaConfig {
+    pub provisioner: WdaBackend,
+    /// WebDriverAgent release tag, used to download the source and as part
+    /// of the build cache key.
+    pub version: String,
+    /// SHA-256 of the downloaded source tarball. Default: the pinned hash
+    /// when `version` is the pinned one, else unchecked. `""` disables.
+    pub source_sha256: Option<String>,
+    /// Existing WebDriverAgent checkout (else the source is downloaded).
+    pub project_dir: Option<PathBuf>,
+    /// Build cache. Default: `$XDG_CACHE_HOME/agentic-app-tester/wda`, else
+    /// `~/Library/Caches/agentic-app-tester/wda` (macOS) or
+    /// `~/.cache/agentic-app-tester/wda`.
+    pub cache_dir: Option<PathBuf>,
+    /// Apple team ID, e.g. "A1B2C3D4E5": the `OU` of the Apple Development
+    /// certificate (also in Xcode > Settings > Accounts). Not the ID in
+    /// parentheses in the certificate's name ("Apple Development: Jane Doe
+    /// (YP466PFWAG)"), which is a personal ID.
+    pub team_id: Option<String>,
+    /// Unique `PRODUCT_BUNDLE_IDENTIFIER`; the runner app is `<id>.xctrunner`.
+    pub bundle_id: Option<String>,
+    pub code_sign_identity: String,
+    /// Pass `-allowProvisioningUpdates -allowProvisioningDeviceRegistration`
+    /// so Xcode may create profiles and register the device.
+    pub allow_provisioning_updates: bool,
+    pub build_timeout_secs: u64,
+    /// Rebuild (re-sign) a cached build whose provisioning profile expires
+    /// within this many days. Free accounts' profiles last 7 days.
+    pub renew_profile_days: u64,
+    /// How long to wait for a freshly launched WDA to answer `/status`
+    /// (includes installing it on the device).
+    pub launch_timeout_secs: u64,
+    pub xcodebuild: String,
+    /// Keychain to unlock before each build (CI).
+    pub keychain_path: Option<PathBuf>,
+    /// Env var holding the keychain password.
+    pub keychain_password_env: String,
+    /// go-ios binary.
+    pub go_ios: String,
+    pub p12_path: Option<PathBuf>,
+    /// Env var holding the P12 password.
+    pub p12_password_env: String,
+    pub mobileprovision_path: Option<PathBuf>,
+    /// go-ios: WDA `.ipa`/`.zip`/`.app` to sign (else go-ios downloads one).
+    pub wda_path: Option<PathBuf>,
+    /// Simulators: prebuilt `WebDriverAgentRunner-Build-Sim-<arch>.zip`
+    /// (else WDA is built with `CODE_SIGNING_ALLOWED=NO`).
+    pub sim_prebuilt_zip: Option<PathBuf>,
+}
+
+impl Default for WdaConfig {
+    fn default() -> Self {
+        Self {
+            provisioner: WdaBackend::Auto,
+            version: WDA_VERSION.into(),
+            source_sha256: None,
+            project_dir: None,
+            cache_dir: None,
+            team_id: None,
+            bundle_id: None,
+            code_sign_identity: "Apple Development".into(),
+            allow_provisioning_updates: false,
+            build_timeout_secs: 1800,
+            renew_profile_days: 2,
+            launch_timeout_secs: 180,
+            xcodebuild: "xcodebuild".into(),
+            keychain_path: None,
+            keychain_password_env: "AAT_KEYCHAIN_PASSWORD".into(),
+            go_ios: "ios".into(),
+            p12_path: None,
+            p12_password_env: "AAT_WDA_P12_PASSWORD".into(),
+            mobileprovision_path: None,
+            wda_path: None,
+            sim_prebuilt_zip: None,
+        }
+    }
+}
+
+impl WdaConfig {
+    /// The backend in effect: `auto` is `xcodebuild` on macOS (Xcode reaches
+    /// iOS 17+ devices through CoreDevice, no tunnel daemon needed), unless a
+    /// `wda_launch_command` is configured.
+    pub fn backend(&self, wda_launch_command: &[String]) -> WdaBackend {
+        match self.provisioner {
+            WdaBackend::Auto if cfg!(target_os = "macos") && wda_launch_command.is_empty() => {
+                WdaBackend::Xcodebuild
+            }
+            WdaBackend::Auto => WdaBackend::None,
+            b => b,
+        }
+    }
+
+    pub fn cache(&self) -> PathBuf {
+        self.cache_dir.clone().unwrap_or_else(default_cache_dir)
+    }
+
+    /// The expected source hash ("" = don't check).
+    pub fn source_hash(&self) -> String {
+        match &self.source_sha256 {
+            Some(h) => h.clone(),
+            None if self.version == WDA_VERSION => WDA_SOURCE_SHA256.into(),
+            None => String::new(),
+        }
+    }
+}
+
+fn default_cache_dir() -> PathBuf {
+    let app = PathBuf::from("agentic-app-tester").join("wda");
+    if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(x).join(app);
+    }
+    match std::env::var_os("HOME") {
+        Some(h) if cfg!(target_os = "macos") => {
+            PathBuf::from(h).join("Library").join("Caches").join(app)
+        }
+        Some(h) => PathBuf::from(h).join(".cache").join(app),
+        None => std::env::temp_dir().join(app),
     }
 }
 
@@ -401,7 +578,40 @@ mod tests {
     #[test]
     fn rejects_unknown_keys() {
         assert!(Config::parse("[android]\nadbb = \"x\"").is_err());
+        assert!(Config::parse("[ios.wda]\nteam = \"x\"").is_err());
         assert!(Config::parse("[flutter]\ndriver = true").is_err());
+    }
+
+    #[test]
+    fn parses_wda_provisioning() {
+        let cfg = Config::default();
+        assert_eq!(cfg.ios.wda.provisioner, WdaBackend::Auto);
+        let want = if cfg!(target_os = "macos") {
+            WdaBackend::Xcodebuild
+        } else {
+            WdaBackend::None
+        };
+        assert_eq!(cfg.ios.wda.backend(&[]), want);
+        assert_eq!(cfg.ios.wda.backend(&["ios".into()]), WdaBackend::None);
+        assert_eq!(cfg.ios.wda.source_hash(), WDA_SOURCE_SHA256);
+        let cfg = Config::parse(
+            r#"
+            [ios.wda]
+            provisioner = "go_ios"
+            version = "v99.0.0"
+            team_id = "TEAM123456"
+            bundle_id = "com.example.WebDriverAgentRunner"
+            allow_provisioning_updates = true
+            cache_dir = "/tmp/wda-cache"
+            "#,
+        )
+        .unwrap();
+        let w = &cfg.ios.wda;
+        assert_eq!(w.provisioner, WdaBackend::GoIos);
+        assert!(w.allow_provisioning_updates);
+        assert_eq!(w.cache(), PathBuf::from("/tmp/wda-cache"));
+        assert_eq!(w.source_hash(), "");
+        assert_eq!(w.p12_password_env, "AAT_WDA_P12_PASSWORD");
     }
 
     #[test]

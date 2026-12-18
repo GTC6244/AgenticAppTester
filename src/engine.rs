@@ -28,6 +28,7 @@ use crate::uitree;
 use crate::unlock::adb::AdbPinUnlocker;
 use crate::unlock::esp32::Esp32PinUnlocker;
 use crate::unlock::{Pin, PinUnlocker};
+use crate::wda::WdaProvisioner;
 
 pub struct Session {
     pub device: String,
@@ -70,6 +71,8 @@ pub struct Engine {
     /// Helper processes per device; outlive sessions (helper lifecycle is
     /// separate from the AUT/session lifecycle).
     helpers: Mutex<HashMap<String, HelperProcesses>>,
+    /// WebDriverAgent provisioner (`[ios.wda]`), if enabled.
+    wda: Option<Arc<dyn WdaProvisioner>>,
     pub poll: Duration,
     pub forward_grace: Duration,
     /// Delay before re-fetching a near-empty UI tree (semantics bridge warm-up).
@@ -119,6 +122,7 @@ impl Engine {
             leases,
             device_leases: Mutex::new(HashMap::new()),
             client: Mutex::new(None),
+            wda: crate::wda::from_config(&cfg.ios, runner.clone()),
             cfg,
             runner,
             sessions: Mutex::new(HashMap::new()),
@@ -454,8 +458,15 @@ impl Engine {
             type_timeout_secs: self.cfg.ios.bt_kbd_timeout_secs,
             alphanumeric: dev.alphanumeric,
             step_delay: self.unlock_delay(self.cfg.ios.unlock_step_delay_ms),
+            settle_delay: self.unlock_delay(self.cfg.ios.unlock_settle_ms),
+            key_delay: self.unlock_delay(self.cfg.ios.unlock_key_delay_ms),
+            verify_timeout: self
+                .unlock_delay(self.cfg.ios.unlock_verify_timeout_secs.saturating_mul(1000)),
+            wake_key: self.cfg.ios.unlock_wake_key.clone(),
+            prompt_key: self.cfg.ios.unlock_prompt_key.clone(),
             wake: self.cfg.ios.wake,
             wda,
+            guard: self.unlock_guard(udid),
         }
     }
 
@@ -522,7 +533,9 @@ impl Engine {
                     // No forwarder (simulator / WDA already on the host): WDA
                     // can only be reached on its own port, which is busy by
                     // definition, so don't let the allocator probe past it.
-                    let preferred = preferred.or_else(|| {
+                    // A provisioned simulator WDA keeps listening on the
+                    // host port it was launched with.
+                    let preferred = preferred.or(procs.wda_port).or_else(|| {
                         self.cfg
                             .ios
                             .forward_command
@@ -530,7 +543,8 @@ impl Engine {
                             .then_some(self.cfg.ios.wda_device_port)
                     });
                     let host_port = self.ios_ports.allocate(&device, preferred).await?;
-                    let t = self.ios_transport();
+                    let mut t = self.ios_transport();
+                    t.locked_unlock = self.ios_launch_unlock(&device);
                     let client = match t.setup(&device, host_port, launch_helper, &mut procs).await
                     {
                         Ok(c) => c,
@@ -994,7 +1008,28 @@ impl Engine {
             cfg: self.cfg.ios.clone(),
             poll: self.poll,
             forward_grace: self.forward_grace,
+            provisioner: self.wda.clone(),
+            locked_unlock: None,
         }
+    }
+
+    /// The ESP32 unlocker plus the configured PIN, used when XCTest reports
+    /// the phone locked while launching WDA (no PIN configured = none).
+    fn ios_launch_unlock(&self, udid: &str) -> Option<crate::transport::LaunchUnlock> {
+        let pin = Pin::new(self.cfg.device(udid).pin?).ok()?;
+        Some(crate::transport::LaunchUnlock {
+            unlocker: Arc::new(self.ios_unlocker(udid, None)),
+            pin,
+        })
+    }
+
+    /// The persisted failed-unlock guard of a device (`crate::unlock::guard`).
+    fn unlock_guard(&self, udid: &str) -> crate::unlock::guard::UnlockGuard {
+        crate::unlock::guard::UnlockGuard::new(
+            self.leases.reg.root(),
+            udid,
+            Duration::from_secs(self.cfg.ios.unlock_failure_cooldown_mins.saturating_mul(60)),
+        )
     }
 
     pub async fn end_session(&self, device: Option<&str>, stop_helper: bool) -> Result<Value> {
@@ -1047,7 +1082,7 @@ impl Engine {
                 self.android_ports.release(&s.device);
             }
             Platform::Ios => {
-                self.ios_transport().teardown(stop_helper, &mut procs);
+                self.ios_transport().teardown(stop_helper, &mut procs).await;
                 self.ios_ports.release(&s.device);
             }
         }
@@ -1416,6 +1451,8 @@ impl Engine {
                 .with_hint("Pass `pin`, or set [devices.\"<id>\"] pin in the config file."));
             }
         };
+        // On iOS the unlocker goes through the device's failed-attempt guard
+        // (`crate::unlock::guard`), shared with the automatic launch unlock.
         let outcome = u.unlock(&pin).await?;
         Ok(json!({"device": device, "outcome": outcome}))
     }
@@ -1451,6 +1488,9 @@ mod tests {
         let mut cfg = Config::default();
         cfg.lease.state_dir = Some(crate::lease::tests::temp_dir());
         cfg.flutter.discovery_timeout_ms = 300;
+        // These tests cover the unprovisioned WDA paths (see crate::wda).
+        cfg.ios.wda.provisioner = crate::config::WdaBackend::None;
+        cfg.ios.wda.cache_dir = Some(crate::lease::tests::temp_dir());
         // Never download the UiA2 helper or touch the user's cache.
         cfg.android.helper_cache_dir = Some(crate::lease::tests::temp_dir());
         cfg.android.helper_release_url = "http://127.0.0.1:9/unused".into();

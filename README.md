@@ -142,7 +142,9 @@ during installs, and the prompts must be tapped by hand.
 
 ### iOS: WebDriverAgent
 
-Building and signing WDA is manual and out of scope for this tool.
+On macOS, `start_session` builds, signs, installs and launches WDA for you: see
+[WebDriverAgent provisioning](#webdriveragent-provisioning). To manage WDA yourself, set
+`ios.wda.provisioner = "none"` (or set `ios.wda_launch_command`):
 
 1. Clone [WebDriverAgent](https://github.com/appium/WebDriverAgent) (v16.x), open `WebDriverAgent.xcodeproj`, set
    your team and a unique bundle id for `WebDriverAgentRunner`, then build for testing:
@@ -182,17 +184,232 @@ already work, and this project does not modify them.
 
 ```text
 bt-kbd [--port P] status                   # must be "connected"
-bt-kbd [--port P] key space                # wake (or WDA /wda/unlock if ios.wake = "wda_unlock")
-bt-kbd [--port P] --timeout T type -       # PIN on stdin (+ "\n" when alphanumeric = true)
+bt-kbd [--port P] key esc                  # wake (ios.unlock_wake_key; or WDA /wda/unlock if ios.wake = "wda_unlock")
+                                           #   wait ios.unlock_settle_ms (1500)
+bt-kbd [--port P] key a                    # bring up the passcode entry (ios.unlock_prompt_key)
+                                           #   wait ios.unlock_settle_ms
+bt-kbd [--port P] key backspace            # alphanumeric passcodes only: drop the prompt key
+bt-kbd [--port P] --timeout T type -       # once per character, that character on stdin,
+                                           #   ios.unlock_key_delay_ms (200) apart
+bt-kbd [--port P] key enter                # only if the passcode does not submit itself
+bt-kbd [--port P] shortcut home            # only if the phone is still locked afterwards (Cmd+H)
 ```
+
+On a real iPhone, typing the PIN straight after the wake key lost the first digit (5 of 6 dots), and pressing
+space on the awake lock screen followed by backspaces opened the lock-screen Camera. So before the passcode entry
+is up the server only sends Escape or a lowercase letter (other wake / prompt keys are refused, digits too: one
+would become part of the passcode if the entry were already up), and a numeric passcode field simply ignores the
+letter. For alphanumeric passcodes one backspace per letter key sent clears it again. If the phone is still locked afterwards, Cmd+H returns to the
+lock screen from Camera or any other lock-screen app.
+
+A 4- or 6-digit numeric passcode submits itself on the last digit, so no Return is pressed (after the unlock it
+would go to the foreground app). Alphanumeric passcodes (`alphanumeric = true`) and numeric codes of other lengths
+get Return; set `alphanumeric = true` for a custom numeric code of 4 or 6 digits too. After typing, the server
+waits `ios.unlock_step_delay_ms`, then checks the lock state for up to `ios.unlock_verify_timeout_secs` (5).
 
 The PIN goes over stdin, never in argv. Lock state is read from WDA `/wda/locked` before and after unlocking.
 So on iOS `unlock_device` needs a session (`start_session` works on a locked phone). Without one it refuses with
-`no_session`, rather than typing the passcode blind into whatever app might have focus.
+`no_session`, rather than typing the passcode blind into whatever app might have focus. `unlock_device` and the
+automatic unlock share the failed-attempt guard described under "Locked phones are unlocked" in
+[iOS: WebDriverAgent](#ios-webdriveragent):
+one passcode entry at a time per device, and none after a recent failure.
 
 On Android, `unlock_device` uses adb with a short delay between steps, because typing too fast drops digits:
 `dumpsys window` (to check lock state) → `input keyevent KEYCODE_WAKEUP` → `wm dismiss-keyguard` →
 `input text <pin>` → `input keyevent KEYCODE_ENTER` → `dumpsys window` (to verify).
+
+## WebDriverAgent provisioning
+
+When the forwarded `/status` does not answer, `start_session` builds, signs, installs and launches WebDriverAgent
+(WDA). It then waits up to `launch_timeout_secs` for WDA to come up. WDA runs as a child of the server and is recorded
+in the device lease, so if the server crashes, the next server stops it. The child's last 200 output lines are kept,
+and an error includes the tail.
+
+The goal is **one-time setup, then unattended**: after the [checklist](#one-time-setup-then-unattended) below, no
+session needs a human.
+
+- `provisioner = "auto"` (the default) uses `xcodebuild` on macOS, unless you set `ios.wda_launch_command`.
+- `"none"` keeps the manual behaviour: `ios.wda_launch_command`, or a WDA you started yourself.
+- `"go_ios"` is opt-in.
+
+WDA itself comes from the [appium/WebDriverAgent](https://github.com/appium/WebDriverAgent) releases (pinned:
+v16.15.3). The source is downloaded once into the cache and checked against a pinned SHA-256, unless you point
+`project_dir` at a checkout of your own.
+
+| Backend | How | Needs |
+|---|---|---|
+| `xcodebuild` (macOS) | `xcodebuild build-for-testing` once, then `xcodebuild test-without-building -xctestrun … -destination id=<UDID>` | Xcode signed in to your Apple account (Xcode > Settings > Accounts), `team_id`, `bundle_id` |
+| `go_ios` (macOS, Linux, Windows) | `ios ui install wda` (signs with your P12 and profile), then `ios runwda` | [go-ios](https://github.com/danielpaulus/go-ios) ≥ 1.3, `bundle_id`, `p12_path`, `mobileprovision_path`, and the tunnel agent on iOS 17+ |
+
+```toml
+[ios.wda]
+provisioner = "auto"                  # default: "xcodebuild" on macOS unless wda_launch_command is set; or "none" / "go_ios"
+team_id = "A1B2C3D4E5"                # the team ID: the certificate's OU, not the ID in its name (see "Team ID" below)
+bundle_id = "com.yourname.WebDriverAgentRunner"   # unique to you; the runner app is <bundle_id>.xctrunner
+allow_provisioning_updates = false    # true: xcodebuild may create profiles and register the device
+# code_sign_identity = "Apple Development"
+# version = "v16.15.3"                # WDA release to download
+# source_sha256 = "…"                 # default: pinned hash for the pinned version; "" skips the check
+# project_dir = "/path/WebDriverAgent"  # use your own checkout instead of downloading
+# cache_dir = "/path"                 # default: ~/Library/Caches/agentic-app-tester/wda ($XDG_CACHE_HOME, ~/.cache)
+# build_timeout_secs = 1800
+# renew_profile_days = 2              # re-sign a cached build whose profile expires within this many days
+# launch_timeout_secs = 180
+# keychain_path = "/path/ci.keychain-db"   # unlocked before each build (CI)
+# keychain_password_env = "AAT_KEYCHAIN_PASSWORD"
+# go_ios = "ios"
+# p12_path = "/path/dev.p12"          # go_ios only
+# p12_password_env = "AAT_WDA_P12_PASSWORD"
+# mobileprovision_path = "/path/wda.mobileprovision"
+# wda_path = "/path/WebDriverAgentRunner-Runner.zip"   # go_ios: WDA build to sign (default: go-ios downloads one)
+# sim_prebuilt_zip = "/path/WebDriverAgentRunner-Build-Sim-arm64.zip"
+```
+
+**Builds are cached.** The `xcodebuild` backend builds once per (WDA version, team ID, bundle ID, Xcode version)
+and device, under `<cache_dir>/derived/`. Later sessions only run `test-without-building`, so they don't rebuild.
+After upgrading Xcode or changing the team or bundle ID, it builds again. The `go_ios` backend installs WDA only
+when `ios apps` does not list `<bundle_id>.xctrunner`. To force a rebuild, delete the cache directory.
+
+**Nothing expires on you.**
+
+- Before reusing a build, the server reads the `ExpirationDate` of its embedded profile. If the profile expires
+  within `renew_profile_days`, it rebuilds, which re-signs WDA. With `allow_provisioning_updates`, Xcode fetches a
+  fresh profile, which is what free 7-day accounts need.
+- If a launch still fails with `profile_expired`, the build is dropped and the server rebuilds and relaunches
+  once, by itself.
+
+**Locked phones are unlocked, and only locked ones.** XCTest can't launch WDA on a locked phone. When xcodebuild
+reports "Unlock … to Continue", the server asks `xcrun devicectl device info lockState` whether the phone really is
+locked. Xcode also prints that line on an unlocked phone while iOS shows the one-time "Enable UI Automation" sheet.
+
+- If devicectl reports the phone unlocked, the server keeps waiting. A launch that still fails then ends in
+  `ui_automation_disabled`, not `device_locked`.
+- If devicectl confirms the phone is locked, `devices."<udid>".pin` is set and the
+  [ESP32 keyboard](#ios-pin-entry-esp32-bluetooth-keyboard) is paired, the server types the passcode, checks
+  with devicectl that the phone is now unlocked, and launches WDA again.
+- No passcode is typed when the lock state is unknown (no devicectl, for example with `go_ios` on Linux), so the
+  digits never end up in an app.
+- After one failed attempt on a device (automatic or `unlock_device`), no server process types the passcode on
+  that device again until the phone is seen unlocked (a launch succeeds, devicectl or WDA reports it unlocked, or
+  `unlock_device` works) or `ios.unlock_failure_cooldown_mins` (60; 0 = no expiry) pass. After 3 failures without
+  an unlock the cooldown no longer applies. Repeated wrong passcodes would disable the phone (or erase it). The
+  attempt is recorded in `<lease.state_dir>/unlock/<udid>.json` (count, time and reason, never the PIN) *before*
+  the first digit is typed, so a restarted or killed server remembers it, and an unreadable record, or a failure
+  dated in the future (the clock moved back), blocks too. Delete that file to allow another attempt right away.
+  Only one passcode entry runs per device at a time, across server processes; a second one is refused rather
+  than interleaving keystrokes. Every failure and its reason is logged to the server log.
+- Without a PIN you get `device_locked`.
+
+**Simulators** are detected through `xcrun simctl list devices` and need no signing settings. With
+`sim_prebuilt_zip` (the `WebDriverAgentRunner-Build-Sim-<arch>.zip` release asset), WDA is installed with
+`simctl install` and launched with `simctl launch --console`. Otherwise it is built with `CODE_SIGNING_ALLOWED=NO`.
+WDA listens directly on the session's host port (no forwarder), so several simulators can run side by side.
+`end_session { stop_helper: true }` terminates it.
+
+**Secrets come from environment variables only**: the P12 password (`$AAT_WDA_P12_PASSWORD`, passed to go-ios
+as `P12_PASSWORD` in its environment) and the keychain password (`$AAT_KEYCHAIN_PASSWORD`, passed to
+`security unlock-keychain` on stdin). Neither is ever in a command line, a log or an error. The config only names
+the variables.
+
+### Provisioning errors
+
+Every failure is a `transport` error with a hint. Known causes get their own `code`:
+
+| `code` | Cause | Fix |
+|---|---|---|
+| `signing_identity_missing` | No Apple account for the team in Xcode, or no valid Apple Development certificate with its private key | Sign in under Xcode > Settings > Accounts; check `team_id`; `security find-identity -v -p codesigning` |
+| `keychain_locked` | codesign hit `errSecInternalComponent` | Unlock the keychain (see CI below) |
+| `profile_missing` | No profile covers `<bundle_id>.xctrunner` and this device | `allow_provisioning_updates = true`, or install a profile by hand |
+| `profile_expired` | The profile expired (7 days on a free account) | Rebuild with `allow_provisioning_updates = true`, or download a new profile, then delete the cache |
+| `developer_cert_not_trusted` | The iPhone does not trust your developer certificate yet | On the device: Settings > General > VPN & Device Management > your certificate > Trust |
+| `tunnel_missing` | iOS 17+ with `go_ios`, and the go-ios tunnel agent has no tunnel for the device | Install the tunnel agent as a service (checklist step 7 below). The server never runs `sudo`. |
+| `ui_automation_disabled` | iOS 17+ has not allowed UI automation: XCTest "Timed out while enabling automation mode", or iOS is still showing "Enable UI Automation" | On the phone: Settings > Developer > check that **Enable UI Automation** is on (it asks for Touch ID, Face ID or the passcode), or confirm the sheet when it appears. The Developer menu only shows once Developer Mode is on (Settings > Privacy & Security > Developer Mode). iOS can ask again later (seen right after an unlock on iOS 27), so check the switch even if it was set before. Never treated as a lock, so no passcode is typed |
+| `device_locked` | The phone was locked when XCTest launched WDA (confirmed with devicectl where available), and it could not be unlocked automatically | Configure the PIN and the ESP32 keyboard (it then unlocks the phone itself), or unlock it and call `start_session` again |
+| `wda_not_configured` | A required setting or environment variable is missing | See the message |
+| `wda_build_failed` / `wda_install_failed` / `helper_start_failed` | Something else | The message includes the `error:` lines and the last output lines |
+
+### One-time setup, then unattended
+
+Do these once per Mac and phone. After that, `start_session` needs nobody.
+
+1. **Xcode**: install it and sign in to your Apple account (Xcode > Settings > Accounts). Set `team_id` and a
+   unique `bundle_id`, and set `allow_provisioning_updates = true` so Xcode can create and renew profiles and
+   register new devices.
+2. **Phone**: pair it with the Mac and tap "Trust This Computer". Turn on Developer Mode (Settings > Privacy &
+   Security > Developer Mode).
+3. **UI Automation** (iOS 17+): on the phone, open Settings > Developer and turn on **Enable UI Automation**. iOS
+   asks for Touch ID, Face ID or the passcode once. If it is off, the first launch shows an "Enable UI Automation"
+   sheet that needs the same confirmation. Until it is confirmed, xcodebuild says "Unlock … to Continue" even on an
+   unlocked phone, and the launch fails with `ui_automation_disabled`. The server never types the passcode for it.
+   The Developer menu appears once Developer Mode is on (step 2). iOS may ask for the confirmation again later (for
+   example after an update or restart), so on `ui_automation_disabled` check the switch again.
+4. **First `start_session`**: it builds, signs and installs WDA. If it fails with `developer_cert_not_trusted`,
+   trust your certificate on the phone (Settings > General > VPN & Device Management > your developer app
+   certificate > Trust) and call `start_session` again. The certificate stays trusted for later builds by the same
+   team.
+5. **Locked phones**: pair the [ESP32 keyboard](#ios-pin-entry-esp32-bluetooth-keyboard) and set
+   `devices."<udid>".pin`, so a locked phone is unlocked without you.
+6. **CI or headless Macs**: set up the signing keychain (see "CI keychains" below).
+7. **go-ios only** (`provisioner = "go_ios"`, iOS 17+): the tunnel agent must always be running, so install it as
+   a service. On macOS, save this as `/Library/LaunchDaemons/com.github.danielpaulus.go-ios-tunnel.plist`, then run
+   `sudo launchctl bootstrap system /Library/LaunchDaemons/com.github.danielpaulus.go-ios-tunnel.plist`:
+
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>Label</key><string>com.github.danielpaulus.go-ios-tunnel</string>
+     <key>ProgramArguments</key>
+     <array><string>/usr/local/bin/ios</string><string>tunnel</string><string>start</string></array>
+     <key>RunAtLoad</key><true/>
+     <key>KeepAlive</key><true/>
+     <key>StandardErrorPath</key><string>/var/log/go-ios-tunnel.log</string>
+   </dict>
+   </plist>
+   ```
+
+   On Linux, use a systemd unit with `ExecStart=/usr/local/bin/ios tunnel start` and `Restart=always`. The server
+   checks for the agent with `ios tunnel ls` and returns `tunnel_missing` if it is not running. It never starts
+   the agent or runs `sudo` itself. The `xcodebuild` backend needs none of this.
+
+### Setting up signing
+
+- **Paid vs free accounts.** A paid Apple Developer Program membership gets one-year profiles, and Xcode
+  renews them for you. A free ("Personal Team") account works, but its profiles expire after **7 days**,
+  and a free team can only create a few App IDs per week. With `allow_provisioning_updates = true`, the server
+  re-signs WDA before its profile runs out (`renew_profile_days`), so the weekly expiry needs no action. Without
+  it, install a fresh profile by hand each week.
+- **Team ID.** `team_id` is the 10-character ID of the team that signs WDA. It is the `OU` (organizational
+  unit) of your Apple Development certificate, which you can see with
+  `security find-certificate -c "Apple Development" -p | openssl x509 -noout -subject`. It also appears in
+  Xcode > Settings > Accounts (select the team), and on the Membership page of the Apple Developer portal.
+  **Don't use the ID in parentheses in the certificate's name.** That ID is your personal identifier, and it is
+  never the team ID, Personal Teams included. For example, the identity `Apple Development: Jane Doe (YP466PFWAG)`
+  signs for team `J8FC28CDT9`, so you set `team_id = "J8FC28CDT9"`. With the wrong ID, the build fails with
+  `signing_identity_missing` ("No Account for Team").
+- **Bundle ID.** It must be unique to you (`com.facebook.WebDriverAgentRunner` belongs to someone else), for
+  example `com.<yourname>.WebDriverAgentRunner`. The installed runner app is `<bundle_id>.xctrunner`. A
+  wildcard profile covers it, or Xcode creates an explicit App ID with `allow_provisioning_updates`.
+- **Trusting the developer certificate.** The first time an app signed by you runs on a phone, iOS refuses
+  to launch it (`developer_cert_not_trusted`). Open Settings > General > VPN & Device Management, tap your
+  developer app certificate and choose **Trust**. Developer Mode must be on as well (Settings > Privacy &
+  Security > Developer Mode).
+- **Installing a `.mobileprovision` by hand** (when you can't use `allow_provisioning_updates`): download it
+  from the Apple Developer portal, then either double-click it, or copy it into
+  `~/Library/Developer/Xcode/UserData/Provisioning Profiles/` (Xcode 16 and later) or
+  `~/Library/MobileDevice/Provisioning Profiles/` (older Xcode). For `go_ios`, set `mobileprovision_path` to the
+  file and `p12_path` to the matching certificate exported as `.p12` (Keychain Access > Export).
+- **CI keychains.** On a CI machine codesign can hang on a keychain password prompt or fail with
+  `errSecInternalComponent`. Import the certificate into a dedicated keychain, set `keychain_path` to it, and
+  export its password in `$AAT_KEYCHAIN_PASSWORD`. Before each build the server runs
+  `security unlock-keychain <keychain_path>` with the password on stdin. Once, when you create the keychain,
+  also run `security set-key-partition-list -S apple-tool:,apple: -s -k "$AAT_KEYCHAIN_PASSWORD" <keychain>` and
+  `security list-keychains -d user -s <keychain> login.keychain-db`, so codesign can use the key without a
+  prompt.
+- **iOS 17+.** `xcodebuild` reaches the device through CoreDevice and needs no extra tunnel. go-ios needs its
+  tunnel agent running (`sudo ios tunnel start`), and the server only checks for it with `ios tunnel ls`.
+  Port forwarding to WDA works through usbmux either way (`iproxy` or `ios forward`).
 
 ## Configuration
 
@@ -227,8 +444,17 @@ startup_timeout_secs = 60
 bt_kbd = "bt-kbd"
 # bt_kbd_port = "/dev/cu.usbserial-0001"
 bt_kbd_timeout_secs = 10
-unlock_step_delay_ms = 500
+unlock_step_delay_ms = 500        # after typing, before checking the lock state
+unlock_settle_ms = 1500           # after the wake key and after bringing up the passcode entry
+unlock_key_delay_ms = 200         # between passcode keystrokes
+unlock_verify_timeout_secs = 5    # how long to wait for the phone to report unlocked
+unlock_failure_cooldown_mins = 60 # a failed unlock blocks retries this long (0 = until unlocked; at most 3 tries)
+unlock_wake_key = "esc"           # wakes the screen: "esc" or a lowercase letter
+unlock_prompt_key = "a"           # brings up the passcode entry (same rules; "" = none)
 wake = "key_space"               # or "wda_unlock"
+
+[ios.wda]
+provisioner = "none"             # or "xcodebuild" / "go_ios", see WebDriverAgent provisioning
 
 [lease]
 # state_dir = "/path"            # default: see "Concurrent agents" below
@@ -314,8 +540,10 @@ Button label="Log in" id=login_button [40,600 1000x120] {clickable}
     WDA is unsigned or unreachable, adb/iproxy/bt-kbd is missing, or the keyboard is not connected
     (`helper_unreachable`, `helper_start_failed`, `helper_install_failed`, `helper_download_failed`,
     `helper_checksum_mismatch`, `session_lost`, `command_failed`, `command_timed_out`, `keyboard_not_connected`,
-    …). Recover with `end_session` then `start_session`. Do not blame the app. `helper_config_invalid` means
-    the `android.helper_*` / `server_apk` / `test_apk` settings are wrong: fix the config first.
+    and the [provisioning codes](#provisioning-errors) such as `developer_cert_not_trusted`, `tunnel_missing`,
+    `ui_automation_disabled` or `device_locked`, …). Recover with `end_session` then `start_session`. Do not blame
+    the app. `helper_config_invalid` means the `android.helper_*` / `server_apk` / `test_apk` settings are wrong:
+    fix the config first.
   - `kind: "app"` means the device answered, but the request failed against the app: `no_such_element`,
     `stale_element`, `app_crashed`, `unlock_failed` (wrong PIN?), `invalid_argument`, `no_session`. Re-read
     the UI, relaunch the app, or fix the arguments.

@@ -4,6 +4,7 @@
 
 pub mod adb;
 pub mod esp32;
+pub mod guard;
 
 use std::fmt;
 

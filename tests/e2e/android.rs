@@ -191,6 +191,7 @@ fn android_end_to_end() {
 
     let state = tempfile::tempdir().expect("state dir");
     let mut c = McpClient::start(&config(&serial), state.path(), &artifacts);
+    c.guard_system_dialogs();
     run(&mut c, &serial, &artifacts);
 }
 

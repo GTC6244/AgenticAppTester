@@ -1,0 +1,15 @@
+Command line invocation:
+    /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test-without-building -xctestrun /tmp/aat-fx3/Build/Products/WebDriverAgentRunner_iphoneos26.2-arm64.xctestrun -destination id=00008030-0000AAAABBBBCCCC
+
+2026-12-17 22:29:37.532 xcodebuild[47938:9230080] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+2026-12-17 22:29:37.534 xcodebuild[47938:9230080] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+--- xcodebuild: WARNING: Using the first of multiple matching destinations:
+{ platform:iOS, arch:arm64e, id:00008030-0000AAAABBBBCCCC, name:Test’s iPhone }
+{ platform:iOS, arch:arm64, id:00008030-0000AAAABBBBCCCC, name:Test’s iPhone }
+2026-12-17 22:29:38.889 xcodebuild[47938:9230080] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+2026-12-17 22:29:39.297 xcodebuild[47938:9230080] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+2026-12-17 22:29:42.631 xcodebuild[47938:9230080] [MT] Run Destination Preflight: The destination is not ready.
+Error Domain=com.apple.dt.deviceprep Code=-3 "Unlock Test’s iPhone to Continue" UserInfo={NSRecoveryAttempter=<_DVTErrorRecoveryHandler: 0x6000001353b0>, NSLocalizedRecoveryOptions=(
+    "Cancel Testing"
+), NSLocalizedRecoverySuggestion=Xcode cannot launch WebDriverAgentRunner on Test’s iPhone because the device is locked., DVTRecoveryBlockKey=<__NSMallocBlock__: 0x600000ec0060>, NSLocalizedDescription=Unlock Test’s iPhone to Continue}
+2026-12-17 22:29:42.631 xcodebuild[47938:9230080] [MT] Run Destination Preflight: Waiting for the destination to become ready.

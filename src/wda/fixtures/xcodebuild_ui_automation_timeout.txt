@@ -1,0 +1,40 @@
+Command line invocation:
+    /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test-without-building -xctestrun /tmp/aat-fx3/Build/Products/WebDriverAgentRunner_iphoneos26.2-arm64.xctestrun -destination id=00008030-0000AAAABBBBCCCC
+2026-12-17 23:09:04.852 xcodebuild[87838:9375693] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+2026-12-17 23:09:04.853 xcodebuild[87838:9375693] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+--- xcodebuild: WARNING: Using the first of multiple matching destinations:
+{ platform:iOS, arch:arm64e, id:00008030-0000AAAABBBBCCCC, name:Test’s iPhone }
+{ platform:iOS, arch:arm64, id:00008030-0000AAAABBBBCCCC, name:Test’s iPhone }
+2026-12-17 23:09:05.804 xcodebuild[87838:9375693] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+2026-12-17 23:09:06.150 xcodebuild[87838:9375693] [MT] IDERunDestination: Supported platforms for the buildables in the current scheme is empty.
+2026-12-17 23:09:08.227 xcodebuild[87838:9375693] [MT] DVTDevice: Error locating DeviceSupport directory using Optional("arm64e") or Optional("arm64e"): nilError
+2026-12-17 23:09:10.228605-0500 WebDriverAgentRunner-Runner[1851:307763] [Default] Running tests...
+2026-12-17 23:09:10.291699-0500 WebDriverAgentRunner-Runner[1851:307763] [MC] Reading from public effective user settings.
+2026-12-17 23:10:10.641771-0500 WebDriverAgentRunner-Runner[1851:307763] [Default] Failed to initialize for UI testing: Error Domain=com.apple.dt.XCTest.XCTFuture Code=1000 "Timed out while enabling automation mode." UserInfo={NSLocalizedDescription=Timed out while enabling automation mode.}
+*** If you believe this error represents a bug, please attach the result bundle at /Users/test/Library/Developer/Xcode/DerivedData/WebDriverAgent-fcajtoopwcsgoscppdkhcnpqgqsu/Logs/Test/Test-WebDriverAgentRunner-2026.12.17_23-09-04--0500.xcresult
+2026-12-17 23:10:11.090 xcodebuild[87838:9376010]  IDETestOperationsObserverDebug: Failure collecting diagnostics from devices: Process exited with error 1:
+ ERROR: The operation couldn?t be completed. (CoreDeviceCLISupport.DiagnoseError error 0.)
+This tool generates files that allow Apple to investigate issues with your
+computer and help improve Apple products. The files might contain personal
+information found on your device or associated with your Apple Account(s),
+including but not limited to your name, serial numbers of your device,
+your device name, your device's location over the last one to two days,
+your attached peripheral devices, your user name, your email address and
+email settings, file paths, file names, Siri suggestions, your computer's
+IP addresses, and network connection information.
+This information is used by Apple in accordance with its privacy policy
+(www.apple.com/privacy) and is not shared with any other company. By using
+this tool and sending the results to Apple, you consent to Apple using the
+contents of these files to improve Apple products.
+An error occurred while running devicectl diagnose. Will archive the diagnostics collected thus far.
+Wrote file to /Users/test/Library/Developer/Xcode/DerivedData/WebDriverAgent-fcajtoopwcsgoscppdkhcnpqgqsu/Logs/Test/Test-WebDriverAgentRunner-2026.12.17_23-09-04--0500.xcresult/Staging/1_Test/Diagnostics/devicectl_diagnostics.zip
+Partial devicectl diagnose bundle located here: /Users/test/Library/Developer/Xcode/DerivedData/WebDriverAgent-fcajtoopwcsgoscppdkhcnpqgqsu/Logs/Test/Test-WebDriverAgentRunner-2026.12.17_23-09-04--0500.xcresult/Staging/1_Test/Diagnostics/devicectl_diagnostics.zip
+2026-12-17 23:10:11.103 xcodebuild[87838:9375693] [MT] IDETestOperationsObserverDebug: 65.299 elapsed -- Testing started completed.
+2026-12-17 23:10:11.103 xcodebuild[87838:9375693] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start
+2026-12-17 23:10:11.103 xcodebuild[87838:9375693] [MT] IDETestOperationsObserverDebug: 65.299 sec, +65.299 sec -- end
+Test session results, code coverage, and logs:
+	/Users/test/Library/Developer/Xcode/DerivedData/WebDriverAgent-fcajtoopwcsgoscppdkhcnpqgqsu/Logs/Test/Test-WebDriverAgentRunner-2026.12.17_23-09-04--0500.xcresult
+Testing failed:
+	WebDriverAgentRunner-Runner (1851) encountered an error (The test runner failed to initialize for UI testing. (Underlying Error: Timed out while enabling automation mode.))
+** TEST EXECUTE FAILED **
+Testing started
