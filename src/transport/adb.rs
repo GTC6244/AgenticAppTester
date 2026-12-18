@@ -67,18 +67,13 @@ impl Adb {
         run_ok(self.runner.as_ref(), &cmd).await
     }
 
-    /// Like [`shell`](Self::shell) but the command line is redacted in logs/errors.
-    pub async fn shell_sensitive<I, S>(&self, serial: &str, args: I) -> Result<Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let cmd = self
-            .cmd(
-                Some(serial),
-                std::iter::once("shell".to_string()).chain(args.into_iter().map(Into::into)),
-            )
-            .sensitive();
+    /// Runs `script` in the device shell by piping it to `adb -s <serial> shell`
+    /// over stdin, so secrets in it never appear in the host's (or the device
+    /// shell's) command line. The command is marked sensitive (redacted in
+    /// logs/errors). The script should end with `exit` so the shell's exit
+    /// status (that of the last command) becomes adb's.
+    pub async fn shell_stdin_sensitive(&self, serial: &str, script: String) -> Result<Output> {
+        let cmd = self.cmd(Some(serial), ["shell"]).stdin(script).sensitive();
         run_ok(self.runner.as_ref(), &cmd).await
     }
 

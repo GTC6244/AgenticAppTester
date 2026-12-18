@@ -220,10 +220,13 @@ Button label="Log in" id=login_button [40,600 1000x120] {clickable}
   - `kind: "app"` means the device answered, but the request failed against the app: `no_such_element`,
     `stale_element`, `app_crashed`, `unlock_failed` (wrong PIN?), `invalid_argument`, `no_session`. Re-read
     the UI, relaunch the app, or fix the arguments.
-- **PINs are never logged.** They go through stdin to `bt-kbd`. The adb command that carries a PIN is
-  redacted in logs and errors. It still travels as an argument (`adb shell input text <pin>`), though, so other
-  local users can see it in the process list while that command runs (tracked in #10). rmcp's own logging is
-  capped at `warn`, so request payloads are not logged.
+- **PINs are never logged, and never in a host command line.** On iOS the PIN goes through stdin to `bt-kbd`.
+  On Android it goes through stdin to `adb -s <serial> shell` (the host argv is just that), and the command is
+  redacted in logs and errors. On the device, a numeric PIN is typed as one `input keyevent KEYCODE_<d>` per
+  digit, so no device-side command line holds the whole PIN. A PIN with letters falls back to
+  `input text <pin>`, so for those the PIN is in the argv of the device-side `input` process while it runs
+  (visible to `adb shell ps`, not to other users on the host). rmcp's own logging is capped at `warn`, so
+  request payloads are not logged.
   Repeated wrong PINs can lock out or wipe a device, so check `unlock_failed` before you retry.
 
 ## Flutter apps
