@@ -949,10 +949,10 @@ impl Engine {
             0
         });
         loop {
-            if let Ok(o) = crate::runner::run_ok(self.runner.as_ref(), &cmd).await {
-                if let Some(u) = discovery::find_last(&o.stdout, Some(pid)) {
-                    return Ok(u);
-                }
+            if let Ok(o) = crate::runner::run_ok(self.runner.as_ref(), &cmd).await
+                && let Some(u) = discovery::find_last(&o.stdout, Some(pid))
+            {
+                return Ok(u);
             }
             if start.elapsed() >= timeout {
                 break;
