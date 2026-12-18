@@ -1,0 +1,49 @@
+name: iOS E2E
+
+# macOS minutes cost ~10x Linux, so this runs nightly, on demand, or on PRs
+# labelled `e2e-ios` - not on every PR.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+concurrency:
+  group: ios-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ios-e2e:
+    name: iOS E2E (simulator, prebuilt WDA)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'e2e-ios')
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      AAT_E2E_DEPS: target/e2e-deps
+      AAT_E2E_ARTIFACTS: target/e2e-artifacts
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the server and the E2E tests
+        run: cargo test --locked --features e2e --test e2e --no-run
+      - name: Fetch pinned WebDriverAgent simulator build
+        run: ci/fetch-pinned.sh ios "$AAT_E2E_DEPS"
+      - name: Boot a simulator and install WDA
+        run: echo "AAT_E2E_IOS_UDID=$(ci/ios-sim-setup.sh)" >> "$GITHUB_ENV"
+      - name: Run the iOS E2E suite
+        env:
+          AAT_E2E: "1"
+          AAT_E2E_PLATFORM: ios
+        run: cargo test --locked --features e2e --test e2e ios -- --nocapture
+      - name: Upload E2E artifacts (simulator log, MCP transcript, server log, screenshots)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-e2e-artifacts
+          path: target/e2e-artifacts
+          retention-days: 14
