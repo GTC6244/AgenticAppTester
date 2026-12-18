@@ -8,6 +8,7 @@ pub mod engine;
 pub mod error;
 pub mod flutter;
 pub mod helper;
+pub mod idle;
 pub mod lease;
 pub mod mcp;
 pub mod runner;

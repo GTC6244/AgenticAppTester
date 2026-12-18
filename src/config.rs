@@ -114,6 +114,13 @@ pub struct FlutterConfig {
     pub idle_quiet_ms: u64,
     /// `wait_for_idle`: give up (idle=false) after this long.
     pub idle_timeout_ms: u64,
+    /// `wait_for_idle` without a VM service (native page sources): the tree
+    /// must be identical in this many consecutive samples (at least 2)...
+    pub native_idle_samples: u32,
+    /// ...spanning at least this long (or `quiet_ms`, if longer). A (nearly)
+    /// empty tree, as on a splash / launch screen, must stay unchanged three
+    /// times as long before it counts as idle.
+    pub native_idle_min_quiet_ms: u64,
     /// Tier 2: use `ext.flutter.driver` when the app registers it (needs
     /// `enableFlutterDriverExtension()` in a test entry point). Off by default.
     pub driver_extension: bool,
@@ -139,6 +146,8 @@ impl Default for FlutterConfig {
             auto_wait_for_idle: false,
             idle_quiet_ms: 500,
             idle_timeout_ms: 10_000,
+            native_idle_samples: 3,
+            native_idle_min_quiet_ms: 1000,
             driver_extension: false,
             max_rect_nodes: 300,
             ios_device_log_command: [
@@ -436,6 +445,9 @@ pub struct DeviceConfig {
     pub bt_kbd_port: Option<String>,
     /// Preferred host port for this device's forward.
     pub host_port: Option<u16>,
+    /// Opt-in: when `start_session` / `launch_app` find the device locked,
+    /// unlock it with `pin` instead of only reporting `locked: true`.
+    pub auto_unlock_on_start: bool,
 }
 
 impl fmt::Debug for DeviceConfig {
@@ -445,6 +457,7 @@ impl fmt::Debug for DeviceConfig {
             .field("alphanumeric", &self.alphanumeric)
             .field("bt_kbd_port", &self.bt_kbd_port)
             .field("host_port", &self.host_port)
+            .field("auto_unlock_on_start", &self.auto_unlock_on_start)
             .finish()
     }
 }
@@ -535,8 +548,11 @@ mod tests {
             auto_wait_for_idle = true
             driver_extension = true
             port_range = [9300, 9310]
+            native_idle_samples = 4
+            native_idle_min_quiet_ms = 1500
             [devices."emulator-5554"]
             pin = "1234"
+            auto_unlock_on_start = true
             [devices."0000-ABC"]
             pin = "abcd"
             alphanumeric = true
@@ -564,6 +580,15 @@ mod tests {
             cfg.flutter.enabled && cfg.flutter.auto_wait_for_idle && cfg.flutter.driver_extension
         );
         assert_eq!(cfg.flutter.port_range, [9300, 9310]);
+        assert_eq!(
+            (
+                cfg.flutter.native_idle_samples,
+                cfg.flutter.native_idle_min_quiet_ms
+            ),
+            (4, 1500)
+        );
+        assert!(cfg.device("emulator-5554").auto_unlock_on_start);
+        assert!(!cfg.device("0000-ABC").auto_unlock_on_start, "opt-in");
         assert!(
             !Config::default().flutter.driver_extension,
             "Tier 2 is opt-in"
@@ -580,6 +605,7 @@ mod tests {
         assert!(Config::parse("[android]\nadbb = \"x\"").is_err());
         assert!(Config::parse("[ios.wda]\nteam = \"x\"").is_err());
         assert!(Config::parse("[flutter]\ndriver = true").is_err());
+        assert!(Config::parse("[devices.\"x\"]\nauto_unlock = true").is_err());
     }
 
     #[test]

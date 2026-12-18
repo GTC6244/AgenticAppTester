@@ -3,7 +3,9 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use super::{DeviceDriver, Locator, Platform, Rect, Target, W3cSession, as_string};
+use super::{
+    DeviceDriver, Locator, MatchMode, Platform, Rect, Target, TextMatch, W3cSession, as_string,
+};
 use crate::error::{Result, ToolError, code};
 use crate::helper::HelperClient;
 
@@ -33,17 +35,27 @@ pub fn predicate_literal(s: &str) -> String {
 /// WDA's `name` is the accessibility identifier when one is set (Flutter
 /// `Semantics(identifier:)`), else the label. Flutter semantics nodes carry
 /// their text in `label`, so `text` and `accessibility_id` match label/name.
-pub fn wda_locator(by: Locator, value: &str) -> Result<(&'static str, String)> {
+/// `m` (match mode, case) applies to `text` and `accessibility_id`.
+pub fn wda_locator(by: Locator, value: &str, m: TextMatch) -> Result<(&'static str, String)> {
     let lit = predicate_literal(value);
+    let op = format!(
+        "{}{}",
+        match m.mode {
+            MatchMode::Exact => "==",
+            MatchMode::Prefix => "BEGINSWITH",
+            MatchMode::Contains => "CONTAINS",
+        },
+        if m.ignore_case { "[c]" } else { "" }
+    );
     Ok(match by {
         Locator::Id => ("accessibility id", value.to_string()),
         Locator::AccessibilityId => (
             "predicate string",
-            format!("name == {lit} OR label == {lit}"),
+            format!("name {op} {lit} OR label {op} {lit}"),
         ),
         Locator::Text => (
             "predicate string",
-            format!("label == {lit} OR value == {lit} OR name == {lit}"),
+            format!("label {op} {lit} OR value {op} {lit} OR name {op} {lit}"),
         ),
         Locator::Class => ("class name", value.to_string()),
         Locator::Xpath => ("xpath", value.to_string()),
@@ -107,8 +119,8 @@ impl DeviceDriver for IosWdaDriver {
         as_string(self.s.client.get("/source").await?)
     }
 
-    async fn find_elements(&self, by: Locator, value: &str) -> Result<Vec<String>> {
-        let (using, value) = wda_locator(by, value)?;
+    async fn find_elements(&self, by: Locator, value: &str, m: TextMatch) -> Result<Vec<String>> {
+        let (using, value) = wda_locator(by, value, m)?;
         self.s.find(json!({"using": using, "value": value})).await
     }
 
@@ -368,7 +380,9 @@ mod tests {
 
         assert!(d.source().await.unwrap().starts_with("<XCUI"));
         assert_eq!(
-            d.find_elements(Locator::Id, "login_button").await.unwrap(),
+            d.find_elements(Locator::Id, "login_button", TextMatch::EXACT)
+                .await
+                .unwrap(),
             ["u1"]
         );
         d.click("u1").await.unwrap();
@@ -400,22 +414,58 @@ mod tests {
     #[test]
     fn flutter_friendly_locators() {
         assert_eq!(
-            wda_locator(Locator::AccessibilityId, "Log in").unwrap(),
+            wda_locator(Locator::AccessibilityId, "Log in", TextMatch::EXACT).unwrap(),
             (
                 "predicate string",
                 r#"name == "Log in" OR label == "Log in""#.into()
             )
         );
         assert_eq!(
-            wda_locator(Locator::Text, r#"say "hi""#).unwrap().1,
+            wda_locator(Locator::Text, r#"say "hi""#, TextMatch::EXACT)
+                .unwrap()
+                .1,
             r#"label == "say \"hi\"" OR value == "say \"hi\"" OR name == "say \"hi\"""#
         );
         assert_eq!(
-            wda_locator(Locator::ClassChain, "**/XCUIElementTypeButton")
-                .unwrap()
-                .0,
+            wda_locator(
+                Locator::ClassChain,
+                "**/XCUIElementTypeButton",
+                TextMatch::EXACT
+            )
+            .unwrap()
+            .0,
             "class chain"
         );
-        assert!(wda_locator(Locator::Uiselector, "x").is_err());
+        assert!(wda_locator(Locator::Uiselector, "x", TextMatch::EXACT).is_err());
+    }
+
+    #[test]
+    fn relaxed_text_matching_uses_predicates() {
+        assert_eq!(
+            wda_locator(
+                Locator::AccessibilityId,
+                "Messages",
+                TextMatch::new(MatchMode::Prefix, false)
+            )
+            .unwrap()
+            .1,
+            r#"name BEGINSWITH "Messages" OR label BEGINSWITH "Messages""#
+        );
+        assert_eq!(
+            wda_locator(
+                Locator::Text,
+                "tab",
+                TextMatch::new(MatchMode::Contains, true)
+            )
+            .unwrap()
+            .1,
+            r#"label CONTAINS[c] "tab" OR value CONTAINS[c] "tab" OR name CONTAINS[c] "tab""#
+        );
+        assert_eq!(
+            wda_locator(Locator::Text, "ok", TextMatch::new(MatchMode::Exact, true))
+                .unwrap()
+                .1,
+            r#"label ==[c] "ok" OR value ==[c] "ok" OR name ==[c] "ok""#
+        );
     }
 }

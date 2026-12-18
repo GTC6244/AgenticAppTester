@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::{
-    DeviceDriver, Locator, Platform, Rect, Target, W3cSession, as_string, down, move_to, pause,
-    touch_actions, up, xpath_literal,
+    DeviceDriver, Locator, MatchMode, Platform, Rect, Target, TextMatch, W3cSession, as_string,
+    down, fold_case, move_to, pause, touch_actions, up, xpath_fold, xpath_literal,
 };
 use crate::error::{Result, ToolError, code};
 use crate::helper::HelperClient;
@@ -29,12 +29,39 @@ impl AndroidUiA2Driver {
     }
 }
 
+/// XPath condition comparing `attr` (e.g. `@text`) with `value` under `m`.
+fn xpath_cond(attr: &str, value: &str, m: TextMatch) -> String {
+    let (lhs, lit) = if m.ignore_case {
+        (xpath_fold(attr), xpath_literal(&fold_case(value)))
+    } else {
+        (attr.to_string(), xpath_literal(value))
+    };
+    match m.mode {
+        MatchMode::Exact => format!("{lhs}={lit}"),
+        MatchMode::Prefix => format!("starts-with({lhs}, {lit})"),
+        MatchMode::Contains => format!("contains({lhs}, {lit})"),
+    }
+}
+
 /// Maps a locator to UiA2's `(strategy, selector)`.
 ///
 /// `text` matches `@text` or `@content-desc`: Flutter puts visible labels in
-/// content-desc of generic `android.view.View` semantics nodes.
-pub fn uia2_locator(by: Locator, value: &str) -> Result<(&'static str, String)> {
+/// content-desc of generic `android.view.View` semantics nodes. `m` (match
+/// mode, case) applies to `text` and `accessibility_id`.
+pub fn uia2_locator(by: Locator, value: &str, m: TextMatch) -> Result<(&'static str, String)> {
     Ok(match by {
+        Locator::AccessibilityId if !m.is_exact() => (
+            "xpath",
+            format!("//*[{}]", xpath_cond("@content-desc", value, m)),
+        ),
+        Locator::Text if !m.is_exact() => (
+            "xpath",
+            format!(
+                "//*[{} or {}]",
+                xpath_cond("@text", value, m),
+                xpath_cond("@content-desc", value, m)
+            ),
+        ),
         Locator::Id if value.contains(":id/") => ("id", value.to_string()),
         // Bare ids: Flutter `Semantics(identifier:)` appears as a bare
         // resource-id; native apps use `<pkg>:id/<name>`. Match either.
@@ -184,8 +211,8 @@ impl DeviceDriver for AndroidUiA2Driver {
         as_string(self.s.get("/source").await?)
     }
 
-    async fn find_elements(&self, by: Locator, value: &str) -> Result<Vec<String>> {
-        let (strategy, selector) = uia2_locator(by, value)?;
+    async fn find_elements(&self, by: Locator, value: &str, m: TextMatch) -> Result<Vec<String>> {
+        let (strategy, selector) = uia2_locator(by, value, m)?;
         self.s
             .find(json!({"strategy": strategy, "selector": selector, "context": ""}))
             .await
@@ -448,7 +475,7 @@ mod tests {
 
         assert_eq!(d.source().await.unwrap(), "<hierarchy/>");
         assert_eq!(
-            d.find_elements(Locator::Id, "com.app:id/login")
+            d.find_elements(Locator::Id, "com.app:id/login", TextMatch::EXACT)
                 .await
                 .unwrap(),
             ["e1"]
@@ -555,7 +582,7 @@ mod tests {
     #[test]
     fn flutter_friendly_locators() {
         // Semantics(identifier:) -> resource-id
-        let (s, sel) = uia2_locator(Locator::Id, "login_button").unwrap();
+        let (s, sel) = uia2_locator(Locator::Id, "login_button", TextMatch::EXACT).unwrap();
         assert_eq!(s, "xpath");
         assert!(
             sel.starts_with("//*[@resource-id='login_button' or substring("),
@@ -563,22 +590,66 @@ mod tests {
         );
         assert!(sel.contains("- 16 + 1)=':id/login_button'"), "{sel}");
         assert_eq!(
-            uia2_locator(Locator::Id, "com.app:id/login").unwrap(),
+            uia2_locator(Locator::Id, "com.app:id/login", TextMatch::EXACT).unwrap(),
             ("id", "com.app:id/login".into())
         );
         // Semantics label -> content-desc
         assert_eq!(
-            uia2_locator(Locator::AccessibilityId, "Log in").unwrap().0,
+            uia2_locator(Locator::AccessibilityId, "Log in", TextMatch::EXACT)
+                .unwrap()
+                .0,
             "accessibility id"
         );
         assert_eq!(
-            uia2_locator(Locator::Text, "Log in").unwrap(),
+            uia2_locator(Locator::Text, "Log in", TextMatch::EXACT).unwrap(),
             (
                 "xpath",
                 "//*[@text='Log in' or @content-desc='Log in']".into()
             )
         );
-        assert!(uia2_locator(Locator::Predicate, "x").is_err());
+        assert!(uia2_locator(Locator::Predicate, "x", TextMatch::EXACT).is_err());
+    }
+
+    #[test]
+    fn relaxed_text_matching_uses_xpath() {
+        // Flutter joins multi-line labels into content-desc: "Messages\nTab 2 of 4".
+        let prefix = TextMatch::new(MatchMode::Prefix, false);
+        assert_eq!(
+            uia2_locator(Locator::Text, "Messages", prefix).unwrap(),
+            (
+                "xpath",
+                "//*[starts-with(@text, 'Messages') or starts-with(@content-desc, 'Messages')]"
+                    .into()
+            )
+        );
+        assert_eq!(
+            uia2_locator(
+                Locator::AccessibilityId,
+                "Tab 2",
+                TextMatch::new(MatchMode::Contains, false)
+            )
+            .unwrap(),
+            ("xpath", "//*[contains(@content-desc, 'Tab 2')]".into())
+        );
+        let (s, sel) = uia2_locator(
+            Locator::AccessibilityId,
+            "MESSAGES",
+            TextMatch::new(MatchMode::Exact, true),
+        )
+        .unwrap();
+        assert_eq!(s, "xpath");
+        assert!(
+            sel.starts_with("//*[translate(@content-desc, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                && sel.ends_with(")='messages']"),
+            "{sel}"
+        );
+        // Exact, case-sensitive stays on the fast native strategy.
+        assert_eq!(
+            uia2_locator(Locator::AccessibilityId, "Log in", TextMatch::EXACT)
+                .unwrap()
+                .0,
+            "accessibility id"
+        );
     }
 
     #[test]

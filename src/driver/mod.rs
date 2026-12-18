@@ -71,6 +71,113 @@ impl Locator {
     }
 }
 
+/// How `text` / `accessibility_id` values are compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchMode {
+    /// The whole string (default).
+    #[default]
+    Exact,
+    /// The string starts with the value, e.g. "Messages" matches the Flutter
+    /// label "Messages\nTab 2 of 4".
+    Prefix,
+    /// The value appears anywhere in the string.
+    Contains,
+}
+
+/// A match mode plus case sensitivity, for `text` / `accessibility_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TextMatch {
+    pub mode: MatchMode,
+    pub ignore_case: bool,
+}
+
+impl TextMatch {
+    pub const EXACT: TextMatch = TextMatch {
+        mode: MatchMode::Exact,
+        ignore_case: false,
+    };
+
+    pub fn new(mode: MatchMode, ignore_case: bool) -> Self {
+        Self { mode, ignore_case }
+    }
+
+    pub fn is_exact(&self) -> bool {
+        *self == Self::EXACT
+    }
+
+    /// Whether `hay` matches `needle` under this mode (local matching).
+    pub fn matches(&self, hay: &str, needle: &str) -> bool {
+        let (h, n) = if self.ignore_case {
+            (fold_case(hay), fold_case(needle))
+        } else {
+            (hay.to_string(), needle.to_string())
+        };
+        match self.mode {
+            MatchMode::Exact => h == n,
+            MatchMode::Prefix => h.starts_with(&n),
+            MatchMode::Contains => h.contains(&n),
+        }
+    }
+
+    /// Short human description, e.g. `starts with (ignoring case)`.
+    pub fn describe(&self) -> String {
+        let m = match self.mode {
+            MatchMode::Exact => "equals",
+            MatchMode::Prefix => "starts with",
+            MatchMode::Contains => "contains",
+        };
+        if self.ignore_case {
+            format!("{m} (ignoring case)")
+        } else {
+            m.to_string()
+        }
+    }
+
+    /// The relaxations of `self`, from least to most relaxed (for hints).
+    pub fn relaxations(&self) -> Vec<TextMatch> {
+        let all = [
+            TextMatch::new(MatchMode::Exact, false),
+            TextMatch::new(MatchMode::Exact, true),
+            TextMatch::new(MatchMode::Prefix, false),
+            TextMatch::new(MatchMode::Prefix, true),
+            TextMatch::new(MatchMode::Contains, false),
+            TextMatch::new(MatchMode::Contains, true),
+        ];
+        let rank = |m: &TextMatch| all.iter().position(|a| a == m).unwrap_or(0);
+        let me = rank(self);
+        all.into_iter()
+            .filter(|m| {
+                rank(m) > me
+                    && m.mode as u8 >= self.mode as u8
+                    && (m.ignore_case || !self.ignore_case)
+            })
+            .collect()
+    }
+}
+
+/// Upper-case letters folded by case-insensitive matching on Android (XPath
+/// 1.0 `translate`): ASCII and Latin-1. iOS predicates fold all of Unicode.
+fn fold_pairs() -> impl Iterator<Item = (char, char)> {
+    ('A'..='Z')
+        .chain('\u{C0}'..='\u{D6}')
+        .chain('\u{D8}'..='\u{DE}')
+        .map(|c| (c, char::from_u32(c as u32 + 32).unwrap_or(c)))
+}
+
+/// Lower-cases `s` the way [`xpath_fold`] does.
+pub fn fold_case(s: &str) -> String {
+    s.chars()
+        .map(|c| fold_pairs().find(|(u, _)| *u == c).map_or(c, |(_, l)| l))
+        .collect()
+}
+
+/// `translate(<expr>, 'ABC…', 'abc…')`: XPath 1.0 has no `lower-case`.
+pub fn xpath_fold(expr: &str) -> String {
+    let (upper, lower): (String, String) = fold_pairs().unzip();
+    format!("translate({expr}, '{upper}', '{lower}')")
+}
+
 fn flutter_only(by: Locator) -> ToolError {
     ToolError::invalid(format!(
         "locator {by:?} is resolved against the Flutter widget tree, not the native driver"
@@ -111,7 +218,8 @@ pub trait DeviceDriver: Send + Sync {
     async fn end_session(&self) -> Result<()>;
     /// Raw XML page source.
     async fn source(&self) -> Result<String>;
-    async fn find_elements(&self, by: Locator, value: &str) -> Result<Vec<String>>;
+    /// `m` applies to `text` / `accessibility_id` (others are always exact).
+    async fn find_elements(&self, by: Locator, value: &str, m: TextMatch) -> Result<Vec<String>>;
     async fn element_text(&self, id: &str) -> Result<String>;
     async fn element_rect(&self, id: &str) -> Result<Rect>;
     async fn element_attribute(&self, id: &str, name: &str) -> Result<Value>;
@@ -286,6 +394,39 @@ mod tests {
         assert_eq!(xpath_literal("OK"), "'OK'");
         assert_eq!(xpath_literal("it's"), "\"it's\"");
         assert_eq!(xpath_literal("a'b\"c"), "concat('a', \"'\", 'b\"c')");
+    }
+
+    #[test]
+    fn text_match_modes() {
+        let flutter = "Messages\nTab 2 of 4";
+        assert!(!TextMatch::EXACT.matches(flutter, "Messages"));
+        assert!(TextMatch::new(MatchMode::Prefix, false).matches(flutter, "Messages"));
+        assert!(!TextMatch::new(MatchMode::Prefix, false).matches(flutter, "messages"));
+        assert!(TextMatch::new(MatchMode::Prefix, true).matches(flutter, "messages"));
+        assert!(TextMatch::new(MatchMode::Contains, false).matches(flutter, "Tab 2"));
+        assert!(TextMatch::new(MatchMode::Exact, true).matches("ÉCOLE", "école"));
+        assert_eq!(fold_case("ÀB×Þz"), "àb×þz");
+        let r = TextMatch::EXACT.relaxations();
+        assert_eq!(r.len(), 5);
+        assert_eq!(r[0], TextMatch::new(MatchMode::Exact, true));
+        assert_eq!(r[1], TextMatch::new(MatchMode::Prefix, false));
+        // Relaxing a case-insensitive prefix never goes back to case-sensitive.
+        assert_eq!(
+            TextMatch::new(MatchMode::Prefix, true).relaxations(),
+            [TextMatch::new(MatchMode::Contains, true)]
+        );
+        assert_eq!(
+            TextMatch::new(MatchMode::Prefix, true).describe(),
+            "starts with (ignoring case)"
+        );
+    }
+
+    #[test]
+    fn xpath_fold_tables_line_up() {
+        let f = xpath_fold("@text");
+        let parts: Vec<&str> = f.split('\'').collect();
+        assert_eq!(parts[1].chars().count(), parts[3].chars().count());
+        assert!(parts[1].starts_with("ABC") && parts[3].starts_with("abc"));
     }
 
     #[test]
