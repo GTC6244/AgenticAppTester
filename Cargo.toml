@@ -13,6 +13,17 @@ repository = "https://github.com/GTC6244/AgenticAppTester"
 name = "agentic-app-tester"
 path = "src/main.rs"
 
+[[test]]
+# End-to-end suite: drives the real binary over stdio against an emulator,
+# simulator or device. Built only with `--features e2e`, and each test also
+# needs `AAT_E2E=1`, so plain `cargo test` runs none of it. See README.
+name = "e2e"
+path = "tests/e2e/main.rs"
+required-features = ["e2e"]
+
+[features]
+e2e = []
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"

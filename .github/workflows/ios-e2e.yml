@@ -1,0 +1,59 @@
+name: iOS E2E
+
+# macOS minutes cost ~10x Linux, so this runs nightly, on demand, or on PRs
+# labelled `e2e-ios` - not on every PR.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ios-e2e:
+    name: iOS E2E (simulator, prebuilt WDA)
+    # On PRs: only when labelled `e2e-ios`, and for `labeled` events only when
+    # that label is the one just added (other labels must not restart the run).
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'e2e-ios') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'e2e-ios'))
+    # Job-level, so runs whose job is skipped never cancel an active one.
+    concurrency:
+      group: ios-e2e-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      AAT_E2E_DEPS: target/e2e-deps
+      AAT_E2E_ARTIFACTS: target/e2e-artifacts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the server and the E2E tests
+        run: cargo test --locked --features e2e --test e2e --no-run
+      - name: Fetch pinned WebDriverAgent simulator build
+        run: ci/fetch-pinned.sh ios "$AAT_E2E_DEPS"
+      - name: Boot a simulator and install WDA
+        run: echo "AAT_E2E_IOS_UDID=$(ci/ios-sim-setup.sh)" >> "$GITHUB_ENV"
+      - name: Run the iOS E2E suite
+        env:
+          AAT_E2E: "1"
+          AAT_E2E_PLATFORM: ios
+        run: cargo test --locked --features e2e --test e2e ios -- --nocapture
+      - name: Upload E2E artifacts (simulator log, MCP transcript, server log, screenshots)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-e2e-artifacts
+          path: target/e2e-artifacts
+          retention-days: 14

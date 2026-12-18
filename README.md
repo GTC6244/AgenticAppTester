@@ -302,6 +302,55 @@ cargo fmt --check
 The tests cover the route mapping for both drivers, port allocation, error classification, the adb unlock
 command sequence, the `bt-kbd` invocation, transport setup and teardown, and parsing of Flutter-style trees.
 
+### End-to-end tests
+
+`tests/e2e/` drives the real `agentic-app-tester` binary over MCP stdio (a small JSON-RPC client, like an
+agent's) against a real emulator, simulator or device. It is built only with `--features e2e` and skipped
+unless `AAT_E2E=1`, so plain `cargo test` runs none of it. Each run writes `config.toml`,
+`mcp-transcript.jsonl` (PINs and image data elided), `server.log` and `final-screenshot.png` to
+`target/e2e-artifacts/<platform>/` (`$AAT_E2E_ARTIFACTS`), plus `logcat.txt` / `simulator.log` and
+`failure-screenshot.png` when it fails. Leases go to a temporary `AAT_STATE_DIR`.
+
+Pinned dependencies are fetched and SHA-256-checked by `ci/fetch-pinned.sh`: appium-uiautomator2-server
+v10.6.6 (both APKs), the [Appium ApiDemos](https://github.com/appium/android-apidemos) v6.0.18 debug APK as
+the Android app under test, and the prebuilt WebDriverAgent v16.15.3 simulator build. The iOS app under test is
+the simulator's built-in Settings app.
+
+Android (emulator or a device you are happy to install the UiA2 server and ApiDemos on, unlocked):
+
+```sh
+ci/fetch-pinned.sh android target/e2e-deps
+AAT_E2E_ANDROID_SERIAL=emulator-5554 ci/android-e2e.sh
+```
+
+`ci/android-e2e.sh` waits up to `AAT_E2E_BOOT_TIMEOUT_SECS` (300) for boot, sets `AAT_E2E=1` and the APK
+paths, and for `emulator-*` serials defaults to `AAT_E2E_PIN_ROUNDTRIP=1`: it sets PIN `1234` with
+`locksettings set-pin`, locks, checks that a wrong PIN gives `unlock_failed`, unlocks, clears the PIN and
+restores `lock_screen_lock_after_timeout`. Other serials default to `0`. **Only opt in on a device without a
+lock-screen PIN.** On a phone that has one, pass `AAT_E2E_DEVICE_PIN=<its PIN>` to lock and unlock with it
+instead.
+Some OEM builds (e.g. MIUI) refuse `adb install` until "Install via USB" is enabled.
+
+iOS (macOS with Xcode; creates and boots a simulator named `aat-e2e`):
+
+```sh
+ci/fetch-pinned.sh ios target/e2e-deps
+export AAT_E2E_IOS_UDID=$(ci/ios-sim-setup.sh)
+AAT_E2E=1 AAT_E2E_PLATFORM=ios cargo test --features e2e --test e2e ios -- --nocapture
+xcrun simctl delete "$AAT_E2E_IOS_UDID"
+```
+
+The scenarios: `list_devices`, `start_session` (forward and lease checked), `get_ui_tree` (compact, raw and
+filtered), `find_elements`/`get_element`, `tap` (element and coordinates, plus a stale ID giving an `app`
+error), `type_text` (element and focused) and `clear`, `swipe`, `long_press`, `press_key`,
+`launch_app`/`terminate_app`/`get_active_app`, lock/unlock (Android only), `screenshot`, and `end_session`
+(forward removed, lease released). iOS unlock stays unit-tested only: simulators have no passcode screen.
+
+CI (`.github/workflows/`): `ci.yml` runs fmt, clippy and `cargo test`, plus the Android suite on a
+KVM-accelerated API 34 `google_apis` x86_64 emulator (cached AVD), on every PR and push to `main`.
+`ios-e2e.yml` runs the iOS suite nightly, on `workflow_dispatch`, and on PRs labelled `e2e-ios`. Failed runs
+upload `target/e2e-artifacts` as a workflow artifact.
+
 Out of scope: building or signing WDA, CI with real devices, WebView/hybrid contexts, and test
 recording/codegen.
 
