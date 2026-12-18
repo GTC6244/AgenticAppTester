@@ -792,6 +792,7 @@ impl Engine {
         let mut pid = None;
         let mut log = String::new();
         let mut engine_seen: Option<std::time::Instant> = None;
+        let mut pid_seen = start;
         loop {
             if pid.is_none() {
                 pid = self
@@ -800,6 +801,7 @@ impl Engine {
                     .await
                     .ok()
                     .and_then(|o| discovery::parse_pid(&o.stdout));
+                pid_seen = std::time::Instant::now();
             }
             if let Some(p) = pid {
                 let cmd = Cmd::new(
@@ -822,14 +824,15 @@ impl Engine {
                     return Ok(u);
                 }
                 // The URI comes right after the engine loads: stop early for
-                // a non-Flutter app (no engine after 1 s) or a release build
-                // (engine up for 2 s, still no URI).
+                // a non-Flutter app (no engine 2 s after the process
+                // appeared; a cold start can take a while to load it) or a
+                // release build (engine up for 2 s, still no URI).
                 if discovery::shows_flutter_engine(&log) {
                     let seen = *engine_seen.get_or_insert_with(std::time::Instant::now);
                     if seen.elapsed() >= Duration::from_millis(2000) {
                         break;
                     }
-                } else if start.elapsed() >= Duration::from_millis(1000) {
+                } else if pid_seen.elapsed() >= Duration::from_millis(2000) {
                     break;
                 }
             }
@@ -1912,6 +1915,55 @@ mod tests {
             e.leases.port_holder(vm_port).is_none(),
             "VM port lease released"
         );
+    }
+
+    #[tokio::test]
+    async fn android_slow_cold_start_is_not_reported_as_not_flutter() {
+        use crate::flutter::vm::mock::MockVm;
+        let vm = MockVm::start(crate::flutter::tests::debug_app(&[])).await;
+        let server = helper().await;
+        expect(&server, "DELETE", "/session/S", None, json!(null)).await;
+        // The process shows up after 1.1 s and loads the engine 0.4 s later.
+        let t0 = std::time::Instant::now();
+        let runner = FakeRunner::new(move |c| {
+            let has = |a: &str| c.args.iter().any(|x| x == a);
+            let t = t0.elapsed();
+            Ok(if c.args.first().map(String::as_str) == Some("devices") {
+                Output::ok("List of devices attached\nemu-1\tdevice model:Pixel\n")
+            } else if has("pidof") {
+                Output::ok(if t < Duration::from_millis(1100) {
+                    ""
+                } else {
+                    "4242\n"
+                })
+            } else if has("logcat") {
+                Output::ok(if t < Duration::from_millis(1500) {
+                    ""
+                } else {
+                    DEBUG_LOGCAT
+                })
+            } else {
+                Output::ok("")
+            })
+        });
+        let mut cfg = test_cfg();
+        cfg.flutter.port_range = [vm.port, vm.port];
+        cfg.flutter.discovery_timeout_ms = 4000;
+        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        e.poll = Duration::from_millis(5);
+        let v = e
+            .start_session(
+                None,
+                None,
+                None,
+                Some("dev.aat.sample".into()),
+                Some(server.address().port()),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(v["flutter"]["mode"], "debug", "{v}");
+        e.end_session(None, false).await.unwrap();
     }
 
     #[tokio::test]
