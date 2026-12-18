@@ -18,7 +18,7 @@
 //! ```
 //!
 //! Which keys are safe on the lock screen was learned on a real iPhone SE
-//! (iOS 26): a key on the dark screen wakes it, and a digit on the awake lock
+//! (iOS 27): a key on the dark screen wakes it, and a digit on the awake lock
 //! screen brings up the passcode entry without being entered (typing the PIN
 //! straight after a wake left 5 of 6 dots). Space pressed on the awake lock
 //! screen, followed by backspaces, opened the lock-screen Camera instead.
