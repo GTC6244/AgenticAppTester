@@ -65,6 +65,35 @@ pub fn uia2_locator(by: Locator, value: &str) -> Result<(&'static str, String)> 
     })
 }
 
+/// Validates an Android `package` or `package/activity` before it goes into an
+/// `adb shell` command line. `adb shell` hands the joined arguments to the
+/// device's `sh`, so anything beyond package-name characters (`;`, `$`, spaces,
+/// quotes, ...) would be interpreted by the shell.
+pub fn validate_app_id(app_id: &str) -> Result<()> {
+    let (pkg, activity) = match app_id.split_once('/') {
+        Some((p, a)) => (p, Some(a)),
+        None => (app_id, None),
+    };
+    let pkg_ok = !pkg.is_empty()
+        && !pkg.starts_with('.')
+        && pkg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    let act_ok = activity.is_none_or(|a| {
+        !a.is_empty()
+            && a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    });
+    if pkg_ok && act_ok {
+        Ok(())
+    } else {
+        Err(ToolError::invalid(format!(
+            "invalid Android app id {app_id:?}: expected <package> or <package>/<activity> \
+             (letters, digits, '_' and '.')"
+        )))
+    }
+}
+
 /// Android keycode for a key name, or a raw number / `keycode:<n>`.
 pub fn android_keycode(key: &str) -> Option<i64> {
     let k = key.trim().to_ascii_lowercase();
@@ -237,6 +266,7 @@ impl DeviceDriver for AndroidUiA2Driver {
     }
 
     async fn launch_app(&self, app_id: &str) -> Result<()> {
+        validate_app_id(app_id)?;
         let out = if app_id.contains('/') {
             self.adb
                 .shell(&self.serial, ["am", "start", "-W", "-n", app_id])
@@ -271,6 +301,7 @@ impl DeviceDriver for AndroidUiA2Driver {
     }
 
     async fn terminate_app(&self, app_id: &str) -> Result<()> {
+        validate_app_id(app_id)?;
         let pkg = app_id.split('/').next().unwrap_or(app_id);
         self.adb
             .shell(&self.serial, ["am", "force-stop", pkg])
@@ -545,6 +576,41 @@ mod tests {
             )
         );
         assert!(uia2_locator(Locator::Predicate, "x").is_err());
+    }
+
+    #[test]
+    fn app_ids_are_validated() {
+        for ok in [
+            "com.example.app",
+            "com.example.app/.Main",
+            "a_b.c/com.a.Main",
+        ] {
+            assert!(validate_app_id(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "com.x; rm -rf /sdcard",
+            "com.x&&reboot",
+            "com.x/$(id)",
+            "com.x/",
+            "/.Main",
+            "-p",
+            "com.x Main",
+            "com.x/.Main'",
+        ] {
+            let e = validate_app_id(bad).unwrap_err();
+            assert_eq!(e.code, code::INVALID_ARGUMENT, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_app_ids_never_reach_adb() {
+        let runner = FakeRunner::default();
+        let (d, _server) = driver(runner.clone()).await;
+        assert!(d.launch_app("com.x; reboot").await.is_err());
+        assert!(d.launch_app("com.x/.Main;reboot").await.is_err());
+        assert!(d.terminate_app("com.x`reboot`").await.is_err());
+        assert!(runner.lines().is_empty(), "{:?}", runner.lines());
     }
 
     #[test]

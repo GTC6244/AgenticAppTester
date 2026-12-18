@@ -184,7 +184,7 @@ one connected device) exists.
 | `swipe` | `from_x`, `from_y`, `to_x`, `to_y`, `duration_ms?`. |
 | `long_press` | `element_id`, or `x` and `y`; `duration_ms?`. |
 | `press_key` | `back` (Android only), `home`, `enter`, `delete`, `tab`, `space`, `volume_up`/`volume_down`, `menu`, `app_switch`, or `keycode:<n>` (Android). |
-| `launch_app` / `terminate_app` | `app_id`: an Android package (or `package/activity`) or an iOS bundle id. |
+| `launch_app` / `terminate_app` | `app_id`: an Android package (or `package/activity`; letters, digits, `_` and `.` only, because it goes through `adb shell`) or an iOS bundle id. |
 | `get_active_app` | Returns the foreground app. |
 | `is_locked` / `lock_device` | Lock state, and locking the screen. |
 | `unlock_device` | `pin?`, which falls back to the configured PIN. Uses adb on Android and the ESP32 keyboard on iOS. |
