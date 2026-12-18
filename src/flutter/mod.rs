@@ -202,14 +202,17 @@ impl FlutterContext {
     }
 
     fn check_alive(inner: &mut Inner) {
-        if inner.conn.as_ref().is_some_and(|c| c.vm.is_closed()) {
+        if let Some(c) = inner.conn.as_ref().filter(|c| c.vm.is_stale()) {
+            let why = if c.vm.is_closed() {
+                "the Dart VM service connection was lost (app killed or relaunched)"
+            } else {
+                "the Flutter isolate went away (hot restart)"
+            };
             inner.conn = None;
             inner.lost = true;
-            inner.reason = Some(
-                "the Dart VM service connection was lost (hot restart or app killed); \
-                 it is re-detected on the next launch_app / get_active_app"
-                    .into(),
-            );
+            inner.reason = Some(format!(
+                "{why}; it is re-detected on the next launch_app / get_active_app"
+            ));
         }
     }
 
@@ -1273,6 +1276,38 @@ pub(crate) mod tests {
         );
         // The token in the URL never reaches the reported reason.
         assert!(!s.to_string().contains("s3cr3t"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn hot_restart_marks_the_connection_lost() {
+        use std::sync::atomic::AtomicBool;
+        let restarted = Arc::new(AtomicBool::new(false));
+        let app = debug_app(&[]);
+        let r = restarted.clone();
+        let vm = MockVm::start(Arc::new(move |m, p| {
+            if r.load(Ordering::SeqCst) && m == "ext.flutter.inspector.getRootWidgetTree" {
+                return Err(json!({"code": -32602, "message": "Invalid params",
+                    "data": {"details": "invalid 'isolateId' parameter: isolates/1"}}));
+            }
+            app(m, p)
+        }))
+        .await;
+        let f = attached(&vm, cfg(), 1.0).await;
+        f.tree().await.unwrap();
+        // The socket stays open across a hot restart; the isolate does not.
+        restarted.store(true, Ordering::SeqCst);
+        let e = f.tree().await.unwrap_err();
+        assert_eq!((e.is_transport(), e.code), (true, code::VM_SERVICE_LOST));
+        assert!(f.lost().await, "re-detected on the next get_active_app");
+        assert!(!f.connected().await);
+        let s = f.status().await;
+        assert!(
+            s["capabilities"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("hot restart"),
+            "{s}"
+        );
     }
 
     #[test]

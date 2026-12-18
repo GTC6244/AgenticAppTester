@@ -40,6 +40,9 @@ pub struct VmService {
     events: broadcast::Sender<StreamEvent>,
     next: AtomicU64,
     closed: Arc<AtomicBool>,
+    /// A request found the isolate gone (hot restart) while the socket
+    /// stayed open: the connection is useless and must be re-detected.
+    isolate_gone: AtomicBool,
     timeout: Duration,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -152,6 +155,7 @@ impl VmService {
             events,
             next: AtomicU64::new(1),
             closed,
+            isolate_gone: AtomicBool::new(false),
             timeout,
             tasks: vec![reader, writer],
         })
@@ -159,6 +163,11 @@ impl VmService {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Closed, or the isolate it was attached to is gone (hot restart).
+    pub fn is_stale(&self) -> bool {
+        self.is_closed() || self.isolate_gone.load(Ordering::SeqCst)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<StreamEvent> {
@@ -194,11 +203,17 @@ impl VmService {
                 if v.get("type").and_then(Value::as_str) == Some("Sentinel")
                     && method == "getIsolate"
                 {
+                    self.isolate_gone.store(true, Ordering::SeqCst);
                     return Err(lost("the Flutter isolate is gone (hot restart?)"));
                 }
                 Ok(v)
             }
-            Ok(Ok(Err(e))) => Err(rpc_error(method, &e)),
+            Ok(Ok(Err(e))) => {
+                if isolate_vanished(&e) {
+                    self.isolate_gone.store(true, Ordering::SeqCst);
+                }
+                Err(rpc_error(method, &e))
+            }
         }
     }
 
@@ -238,6 +253,13 @@ pub fn drop_deep(v: Value) {
 
 /// Maps a JSON-RPC error. A request against a vanished isolate is a lost
 /// connection (transport); anything else is the app refusing (app).
+/// The request named an isolate that no longer exists.
+fn isolate_vanished(e: &Value) -> bool {
+    e["data"]["details"]
+        .as_str()
+        .is_some_and(|d| d.contains("isolateId"))
+}
+
 fn rpc_error(method: &str, e: &Value) -> ToolError {
     let msg = e["message"].as_str().unwrap_or("error");
     let details = e["data"]["details"].as_str().unwrap_or_default();
@@ -367,8 +389,11 @@ mod tests {
             .unwrap_err();
         assert_eq!((e.is_transport(), e.code), (false, code::FLUTTER_ERROR));
         assert!(e.message.contains("kaboom"));
+        assert!(!c.is_stale());
         let e = c.call("getIsolate", json!({})).await.unwrap_err();
         assert_eq!(e.code, code::VM_SERVICE_LOST);
+        // Socket still open, but the isolate is gone: stale.
+        assert!(!c.is_closed() && c.is_stale());
 
         let mut rx = c.subscribe();
         vm.frame(7);
