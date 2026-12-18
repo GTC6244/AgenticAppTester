@@ -68,10 +68,12 @@ impl Adb {
     }
 
     /// Runs `script` in the device shell by piping it to `adb -s <serial> shell`
-    /// over stdin, so secrets in it never appear in the host's (or the device
-    /// shell's) command line. The command is marked sensitive (redacted in
-    /// logs/errors). The script should end with `exit` so the shell's exit
-    /// status (that of the last command) becomes adb's.
+    /// over stdin. The script text is therefore in no host command line and
+    /// not in the argv of the device-side `sh`. Arguments of the commands the
+    /// script runs (e.g. `input text <secret>`) still show up in those
+    /// processes' device-side argv while they run. The command is marked
+    /// sensitive (redacted in logs/errors). The script should end with `exit`
+    /// so the shell's exit status (that of the last command) becomes adb's.
     pub async fn shell_stdin_sensitive(&self, serial: &str, script: String) -> Result<Output> {
         let cmd = self.cmd(Some(serial), ["shell"]).stdin(script).sensitive();
         run_ok(self.runner.as_ref(), &cmd).await
