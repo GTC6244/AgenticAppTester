@@ -39,6 +39,42 @@ pub enum Locator {
     ClassChain,
     /// Android UiSelector, e.g. `new UiSelector().text("OK")` (Android only).
     Uiselector,
+    /// Flutter widget key (`ValueKey('login')` → `login`). Needs the Flutter
+    /// VM service (debug build); otherwise falls back to `id`.
+    FlutterKey,
+    /// Flutter widget runtime type, e.g. `ElevatedButton` (VM service only).
+    FlutterType,
+    /// Flutter rendered text (VM service; otherwise falls back to `text`).
+    FlutterText,
+}
+
+impl Locator {
+    /// The Flutter widget finder for `flutter_*` locators.
+    pub fn flutter(self) -> Option<crate::flutter::tree::FlutterBy> {
+        use crate::flutter::tree::FlutterBy;
+        match self {
+            Locator::FlutterKey => Some(FlutterBy::Key),
+            Locator::FlutterType => Some(FlutterBy::Type),
+            Locator::FlutterText => Some(FlutterBy::Text),
+            _ => None,
+        }
+    }
+
+    /// Native locator used when the Flutter VM service is unavailable.
+    pub fn native_fallback(self) -> Option<Locator> {
+        match self {
+            Locator::FlutterKey => Some(Locator::Id),
+            Locator::FlutterText => Some(Locator::Text),
+            Locator::FlutterType => None,
+            other => Some(other),
+        }
+    }
+}
+
+fn flutter_only(by: Locator) -> ToolError {
+    ToolError::invalid(format!(
+        "locator {by:?} is resolved against the Flutter widget tree, not the native driver"
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
