@@ -5,7 +5,7 @@
 //! Devices and host ports are also leased across server processes (see
 //! [`crate::lease`]), so concurrent agents never share a device or port.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -72,6 +72,12 @@ pub struct Engine {
     /// Helper processes per device; outlive sessions (helper lifecycle is
     /// separate from the AUT/session lifecycle).
     helpers: Mutex<HashMap<String, HelperProcesses>>,
+    /// Devices whose `auto_unlock_on_start` attempt failed: no further PIN is
+    /// typed automatically until the device is seen unlocked or
+    /// `unlock_device` succeeds. (iOS also has the persisted guard in
+    /// `crate::unlock::guard`; Android has no other guard against retyping a
+    /// wrong configured PIN on every launch.)
+    auto_unlock_failed: Mutex<HashSet<String>>,
     /// WebDriverAgent provisioner (`[ios.wda]`), if enabled.
     wda: Option<Arc<dyn WdaProvisioner>>,
     pub poll: Duration,
@@ -128,6 +134,7 @@ impl Engine {
             runner,
             sessions: Mutex::new(HashMap::new()),
             helpers: Mutex::new(HashMap::new()),
+            auto_unlock_failed: Mutex::new(HashSet::new()),
             poll: Duration::from_millis(500),
             forward_grace: Duration::from_secs(3),
             tree_retry_delay: Duration::from_millis(1500),
@@ -639,6 +646,7 @@ impl Engine {
             }
         };
         if !locked {
+            self.auto_unlock_ok(device);
             return LockState {
                 locked: Some(false),
                 ..Default::default()
@@ -654,22 +662,66 @@ impl Engine {
                 };
             }
         };
+        if self.auto_unlock_paused(device) {
+            return LockState {
+                locked: Some(true),
+                auto_unlocked: false,
+                error: Some(
+                    ToolError::app(
+                        code::UNLOCK_FAILED,
+                        "automatic unlock is paused: an earlier auto_unlock_on_start attempt on this \
+                         device failed, so the configured PIN is not typed again automatically",
+                    )
+                    .with_hint(
+                        "Check the PIN and the screen (screenshot), then call unlock_device; automatic \
+                         unlocking resumes once the device has been seen unlocked.",
+                    ),
+                ),
+            };
+        }
         let r = match Pin::new(pin) {
             Ok(pin) => u.unlock(&pin).await,
             Err(e) => Err(e),
         };
         match r {
-            Ok(o) => LockState {
-                locked: Some(o.locked_after.unwrap_or(false)),
-                auto_unlocked: o.locked_after != Some(true),
-                error: None,
-            },
-            Err(e) => LockState {
-                locked: Some(true),
-                auto_unlocked: false,
-                error: Some(e),
-            },
+            Ok(o) => {
+                if o.locked_after == Some(false) {
+                    self.auto_unlock_ok(device);
+                }
+                LockState {
+                    // Unknown after typing: not claimed as unlocked.
+                    locked: o.locked_after,
+                    auto_unlocked: o.locked_after == Some(false),
+                    error: None,
+                }
+            }
+            Err(e) => {
+                self.auto_unlock_failed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(device.to_string());
+                LockState {
+                    locked: Some(true),
+                    auto_unlocked: false,
+                    error: Some(e),
+                }
+            }
         }
+    }
+
+    /// The device was seen unlocked: automatic unlocking may type again.
+    fn auto_unlock_ok(&self, device: &str) {
+        self.auto_unlock_failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(device);
+    }
+
+    fn auto_unlock_paused(&self, device: &str) -> bool {
+        self.auto_unlock_failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(device)
     }
 
     // ---- Flutter VM service ------------------------------------------------
@@ -1666,6 +1718,9 @@ impl Engine {
         // On iOS the unlocker goes through the device's failed-attempt guard
         // (`crate::unlock::guard`), shared with the automatic launch unlock.
         let outcome = u.unlock(&pin).await?;
+        if outcome.locked_after == Some(false) {
+            self.auto_unlock_ok(&device);
+        }
         Ok(json!({"device": device, "outcome": outcome}))
     }
 }
@@ -2933,6 +2988,126 @@ mod tests {
         assert_eq!(l["locked"], false, "{l}");
         assert!(l.get("warning").is_none(), "{l}");
         e.end_session(None, false).await.unwrap();
+    }
+
+    /// Scripted unlocker: `locked` is the state `is_locked` reports; each
+    /// `unlock` call is counted and returns `outcome`.
+    struct FakeUnlocker {
+        locked: std::sync::atomic::AtomicBool,
+        unlocks: std::sync::atomic::AtomicUsize,
+        outcome: std::result::Result<Option<bool>, ()>,
+    }
+
+    impl FakeUnlocker {
+        fn new(locked: bool, outcome: std::result::Result<Option<bool>, ()>) -> Arc<Self> {
+            Arc::new(Self {
+                locked: locked.into(),
+                unlocks: 0.into(),
+                outcome,
+            })
+        }
+        fn unlocks(&self) -> usize {
+            self.unlocks.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PinUnlocker for FakeUnlocker {
+        async fn is_locked(&self) -> Result<bool> {
+            Ok(self.locked.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        async fn lock(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn unlock(&self, _: &Pin) -> Result<crate::unlock::UnlockOutcome> {
+            self.unlocks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.outcome {
+                Ok(after) => Ok(crate::unlock::UnlockOutcome {
+                    was_locked: true,
+                    locked_after: after,
+                    mechanism: "fake",
+                }),
+                Err(()) => Err(ToolError::app(code::UNLOCK_FAILED, "still locked")),
+            }
+        }
+    }
+
+    fn auto_unlock_engine(auto: bool, pin: Option<&str>) -> Engine {
+        let mut cfg = test_cfg();
+        cfg.devices.insert(
+            "emu-1".into(),
+            crate::config::DeviceConfig {
+                pin: pin.map(str::to_string),
+                auto_unlock_on_start: auto,
+                ..Default::default()
+            },
+        );
+        Engine::with_probe(
+            cfg,
+            Arc::new(FakeRunner::new(|_| Ok(Output::ok("")))),
+            Arc::new(|_| true),
+        )
+    }
+
+    #[tokio::test]
+    async fn auto_unlock_never_types_into_an_unlocked_device_or_without_opt_in() {
+        // Unlocked: nothing is typed, even with auto_unlock_on_start.
+        let e = auto_unlock_engine(true, Some("2580"));
+        let u = FakeUnlocker::new(false, Ok(Some(false)));
+        let d: Arc<dyn PinUnlocker> = u.clone();
+        let l = e.lock_check("emu-1", &d).await;
+        assert_eq!(
+            (l.locked, l.auto_unlocked, u.unlocks()),
+            (Some(false), false, 0)
+        );
+        // Locked, but not opted in / no PIN: reported, nothing typed.
+        for e in [
+            auto_unlock_engine(false, Some("2580")),
+            auto_unlock_engine(true, None),
+        ] {
+            let u = FakeUnlocker::new(true, Ok(Some(false)));
+            let d: Arc<dyn PinUnlocker> = u.clone();
+            let l = e.lock_check("emu-1", &d).await;
+            assert_eq!((l.locked, u.unlocks()), (Some(true), 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_auto_unlock_is_not_retried_until_the_device_is_seen_unlocked() {
+        let e = auto_unlock_engine(true, Some("2580"));
+        let u = FakeUnlocker::new(true, Err(()));
+        let d: Arc<dyn PinUnlocker> = u.clone();
+        let l = e.lock_check("emu-1", &d).await;
+        assert_eq!((l.locked, u.unlocks()), (Some(true), 1));
+        assert_eq!(l.error.unwrap().code, code::UNLOCK_FAILED);
+        // Every later start_session / launch_app: reported, the PIN is not
+        // typed again.
+        for _ in 0..3 {
+            let l = e.lock_check("emu-1", &d).await;
+            assert_eq!(l.locked, Some(true));
+            assert!(l.error.unwrap().message.contains("paused"));
+        }
+        assert_eq!(u.unlocks(), 1);
+        // Seen unlocked (e.g. the user unlocked it by hand): resumes.
+        u.locked.store(false, std::sync::atomic::Ordering::SeqCst);
+        e.lock_check("emu-1", &d).await;
+        u.locked.store(true, std::sync::atomic::Ordering::SeqCst);
+        e.lock_check("emu-1", &d).await;
+        assert_eq!(u.unlocks(), 2);
+    }
+
+    #[tokio::test]
+    async fn unknown_state_after_auto_unlock_is_not_reported_as_unlocked() {
+        let e = auto_unlock_engine(true, Some("2580"));
+        let u = FakeUnlocker::new(true, Ok(None));
+        let d: Arc<dyn PinUnlocker> = u.clone();
+        let l = e.lock_check("emu-1", &d).await;
+        assert_eq!((l.locked, l.auto_unlocked), (None, false));
+        let mut v = json!({});
+        l.merge_into(&mut v, "emu-1", None);
+        assert_eq!(v["locked"], Value::Null, "{v}");
+        assert!(v.get("auto_unlocked").is_none(), "{v}");
     }
 
     /// A session whose page source is the Flutter tab bar fixture.

@@ -526,6 +526,10 @@ one connected device) exists.
 **Locked devices.** `start_session` and `launch_app` check the lock screen first. A locked device is reported as
 `locked: true` with a hint to call `unlock_device`; nothing is typed unless you opt in per device with
 `auto_unlock_on_start = true` (and a `pin`), in which case the device is unlocked before the app is launched.
+Nothing is typed into a device that is already unlocked. If an automatic unlock fails, the result carries
+`auto_unlock_error`, and the PIN is not typed again automatically on that device until it has been seen unlocked or
+`unlock_device` succeeds (iOS also keeps its persisted failed-attempt guard). When the state after typing cannot be
+read, `locked` is `null`.
 
 Example `get_ui_tree` output (Flutter app on Android):
 
