@@ -192,10 +192,20 @@ when `ios apps` does not list `<bundle_id>.xctrunner`. To force a rebuild, delet
 - If a launch still fails with `profile_expired`, the build is dropped and the server rebuilds and relaunches
   once, by itself.
 
-**Locked phones are unlocked.** XCTest can't launch WDA on a locked phone. If `devices."<udid>".pin` is set and
-the [ESP32 keyboard](#ios-pin-entry-esp32-bluetooth-keyboard) is paired, the server unlocks the phone when xcodebuild
-reports "Unlock … to Continue", and launches WDA again. It does this only after that report, which means the lock
-screen has focus, so the passcode can't end up in an app's text field. Without a PIN you get `device_locked`.
+**Locked phones are unlocked, and only locked ones.** XCTest can't launch WDA on a locked phone. When xcodebuild
+reports "Unlock … to Continue", the server asks `xcrun devicectl device info lockState` whether the phone really is
+locked. Xcode also prints that line on an unlocked phone while iOS shows the one-time "Enable UI Automation" sheet.
+
+- If devicectl reports the phone unlocked, the server keeps waiting. A launch that still fails then ends in
+  `ui_automation_disabled`, not `device_locked`.
+- If devicectl confirms the phone is locked, `devices."<udid>".pin` is set and the
+  [ESP32 keyboard](#ios-pin-entry-esp32-bluetooth-keyboard) is paired, the server types the passcode, checks
+  with devicectl that the phone is now unlocked, and launches WDA again.
+- No passcode is typed when the lock state is unknown (no devicectl, for example with `go_ios` on Linux), so the
+  digits never end up in an app.
+- After one failed automatic attempt on a device, the server stops typing the passcode for that device until a
+  launch succeeds. Repeated wrong passcodes would disable the phone.
+- Without a PIN you get `device_locked`.
 
 **Simulators** are detected through `xcrun simctl list devices` and need no signing settings. With
 `sim_prebuilt_zip` (the `WebDriverAgentRunner-Build-Sim-<arch>.zip` release asset), WDA is installed with
@@ -219,8 +229,9 @@ Every failure is a `transport` error with a hint. Known causes get their own `co
 | `profile_missing` | No profile covers `<bundle_id>.xctrunner` and this device | `allow_provisioning_updates = true`, or install a profile by hand |
 | `profile_expired` | The profile expired (7 days on a free account) | Rebuild with `allow_provisioning_updates = true`, or download a new profile, then delete the cache |
 | `developer_cert_not_trusted` | The iPhone does not trust your developer certificate yet | On the device: Settings > General > VPN & Device Management > your certificate > Trust |
-| `tunnel_missing` | iOS 17+ with `go_ios`, and the go-ios tunnel agent has no tunnel for the device | Run the command from the hint, `sudo ios tunnel start --udid=<UDID>`, in another terminal. The server never runs `sudo`. |
-| `device_locked` | The phone was locked when XCTest launched WDA, and it could not be unlocked automatically | Configure the PIN and the ESP32 keyboard (it then unlocks the phone itself), or unlock it and call `start_session` again |
+| `tunnel_missing` | iOS 17+ with `go_ios`, and the go-ios tunnel agent has no tunnel for the device | Install the tunnel agent as a service (checklist step 7 below). The server never runs `sudo`. |
+| `ui_automation_disabled` | iOS 17+ has not allowed UI automation: XCTest "Timed out while enabling automation mode", or iOS is still showing "Enable UI Automation" | One-time step on the phone: Settings > Developer > turn on **Enable UI Automation** (it asks for Touch ID, Face ID or the passcode), or confirm the sheet when it appears. Never treated as a lock, so no passcode is typed |
+| `device_locked` | The phone was locked when XCTest launched WDA (confirmed with devicectl where available), and it could not be unlocked automatically | Configure the PIN and the ESP32 keyboard (it then unlocks the phone itself), or unlock it and call `start_session` again |
 | `wda_not_configured` | A required setting or environment variable is missing | See the message |
 | `wda_build_failed` / `wda_install_failed` / `helper_start_failed` | Something else | The message includes the `error:` lines and the last output lines |
 
@@ -233,14 +244,18 @@ Do these once per Mac and phone. After that, `start_session` needs nobody.
    register new devices.
 2. **Phone**: pair it with the Mac and tap "Trust This Computer". Turn on Developer Mode (Settings > Privacy &
    Security > Developer Mode).
-3. **First `start_session`**: it builds, signs and installs WDA. If it fails with `developer_cert_not_trusted`,
+3. **UI Automation** (iOS 17+): on the phone, open Settings > Developer and turn on **Enable UI Automation**. iOS
+   asks for Touch ID, Face ID or the passcode once. If it is off, the first launch shows an "Enable UI Automation"
+   sheet that needs the same confirmation. Until it is confirmed, xcodebuild says "Unlock … to Continue" even on an
+   unlocked phone, and the launch fails with `ui_automation_disabled`. The server never types the passcode for it.
+4. **First `start_session`**: it builds, signs and installs WDA. If it fails with `developer_cert_not_trusted`,
    trust your certificate on the phone (Settings > General > VPN & Device Management > your developer app
    certificate > Trust) and call `start_session` again. The certificate stays trusted for later builds by the same
    team.
-4. **Locked phones**: pair the [ESP32 keyboard](#ios-pin-entry-esp32-bluetooth-keyboard) and set
+5. **Locked phones**: pair the [ESP32 keyboard](#ios-pin-entry-esp32-bluetooth-keyboard) and set
    `devices."<udid>".pin`, so a locked phone is unlocked without you.
-5. **CI or headless Macs**: set up the signing keychain (see "CI keychains" below).
-6. **go-ios only** (`provisioner = "go_ios"`, iOS 17+): the tunnel agent must always be running, so install it as
+6. **CI or headless Macs**: set up the signing keychain (see "CI keychains" below).
+7. **go-ios only** (`provisioner = "go_ios"`, iOS 17+): the tunnel agent must always be running, so install it as
    a service. On macOS, save this as `/Library/LaunchDaemons/com.github.danielpaulus.go-ios-tunnel.plist`, then run
    `sudo launchctl bootstrap system /Library/LaunchDaemons/com.github.danielpaulus.go-ios-tunnel.plist`:
 

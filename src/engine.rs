@@ -59,6 +59,8 @@ pub struct Engine {
     /// Device leases held by this process (one per session, kept across a
     /// session replacement).
     device_leases: Mutex<HashMap<String, DeviceLease>>,
+    /// Failed automatic unlock attempts while launching WDA, per device.
+    launch_unlock_failures: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicU32>>>,
     /// MCP client name/version, recorded in leases.
     client: Mutex<Option<String>>,
     android_ports: PortAllocator,
@@ -120,6 +122,7 @@ impl Engine {
             ),
             leases,
             device_leases: Mutex::new(HashMap::new()),
+            launch_unlock_failures: Mutex::new(HashMap::new()),
             client: Mutex::new(None),
             wda: crate::wda::from_config(&cfg.ios, runner.clone()),
             cfg,
@@ -995,9 +998,20 @@ impl Engine {
 
     /// The ESP32 unlocker plus the configured PIN, used when XCTest reports
     /// the phone locked while launching WDA (no PIN configured = none).
-    fn ios_launch_unlock(&self, udid: &str) -> Option<(Arc<Esp32PinUnlocker>, Pin)> {
+    fn ios_launch_unlock(&self, udid: &str) -> Option<crate::transport::LaunchUnlock> {
         let pin = Pin::new(self.cfg.device(udid).pin?).ok()?;
-        Some((Arc::new(self.ios_unlocker(udid, None)), pin))
+        let failures = self
+            .launch_unlock_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(udid.to_string())
+            .or_default()
+            .clone();
+        Some(crate::transport::LaunchUnlock {
+            unlocker: Arc::new(self.ios_unlocker(udid, None)),
+            pin,
+            failures,
+        })
     }
 
     pub async fn end_session(&self, device: Option<&str>, stop_helper: bool) -> Result<Value> {

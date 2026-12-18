@@ -17,11 +17,32 @@ struct Rule {
 /// Checked in order; the first rule matching any line wins.
 const RULES: &[Rule] = &[
     Rule {
+        code: code::UI_AUTOMATION_DISABLED,
+        what: "iOS has not allowed UI automation on this device, so XCTest cannot start WebDriverAgent",
+        hint: "One-time setup on the iPhone: Settings > Developer > turn on \"Enable UI Automation\" (iOS asks for \
+               Touch ID / Face ID or the passcode once). If iOS shows \"Enable UI Automation\" when a session starts, \
+               confirm it there. It stays on afterwards. This is not a locked phone: no passcode is typed for it.",
+        matches: |l| {
+            l.contains("enabling automation mode")
+                || l.contains("enable ui automation")
+                || l.contains("ui automation")
+                    && (l.contains("disabled") || l.contains("not enabled"))
+                || l.contains("automation mode")
+                    && (l.contains("disabled") || l.contains("not enabled"))
+        },
+    },
+    Rule {
+        // Xcode's run-destination preflight prints "Unlock <name> to
+        // Continue" both for a locked phone and while iOS waits for the
+        // "Enable UI Automation" confirmation on an unlocked one, so this is
+        // only a candidate: `WdaProvisioner::launch` confirms the lock state
+        // before reporting it.
         code: code::DEVICE_LOCKED,
         what: "the device is locked, so XCTest cannot launch WebDriverAgent",
-        hint: "Set devices.\"<udid>\".pin and pair the ESP32 keyboard (ios.bt_kbd_port) so start_session unlocks the \
-               phone itself and relaunches WDA; otherwise unlock it with `bt-kbd key space` plus the passcode, then call \
-               start_session again.",
+        hint: "Set devices.\"<udid>\".pin and pair the ESP32 keyboard \
+               (ios.bt_kbd_port) so start_session unlocks it itself (it types the passcode only after `devicectl` reports the phone \
+               locked) and relaunches WDA; otherwise unlock it, then call start_session again. If the phone is not \
+               locked, iOS is probably waiting for \"Enable UI Automation\" (Settings > Developer).",
         matches: |l| {
             (l.contains("unlock ") && l.contains("to continue"))
                 || l.contains("because the device is locked")
@@ -107,24 +128,32 @@ pub fn tail(text: &str, n: usize) -> String {
 
 /// Classifies provisioning output. Returns `None` when nothing is recognised.
 pub fn classify(output: &str) -> Option<ToolError> {
+    classify_except(output, &[])
+}
+
+/// [`classify`], ignoring the rules for the codes in `skip`.
+pub fn classify_except(output: &str, skip: &[&str]) -> Option<ToolError> {
     let lines: Vec<(String, &str)> = output
         .lines()
         .map(|l| (l.to_ascii_lowercase(), l.trim()))
         .collect();
-    RULES.iter().find_map(|r| {
-        let (_, line) = lines.iter().find(|(lower, _)| (r.matches)(lower))?;
-        Some(
-            ToolError::transport(
-                r.code,
-                format!(
-                    "{}: {line}\n--- last output ---\n{}",
-                    r.what,
-                    tail(output, TAIL_LINES)
-                ),
+    RULES
+        .iter()
+        .filter(|r| !skip.contains(&r.code))
+        .find_map(|r| {
+            let (_, line) = lines.iter().find(|(lower, _)| (r.matches)(lower))?;
+            Some(
+                ToolError::transport(
+                    r.code,
+                    format!(
+                        "{}: {line}\n--- last output ---\n{}",
+                        r.what,
+                        tail(output, TAIL_LINES)
+                    ),
+                )
+                .with_hint(r.hint),
             )
-            .with_hint(r.hint),
-        )
-    })
+        })
 }
 
 /// A provisioning step failed: a specific error when the output is
@@ -135,7 +164,18 @@ pub fn failure(
     what: &str,
     hint: impl Into<String>,
 ) -> ToolError {
-    classify(output).unwrap_or_else(|| {
+    failure_except(output, &[], fallback, what, hint)
+}
+
+/// [`failure`], ignoring the rules for the codes in `skip`.
+pub fn failure_except(
+    output: &str,
+    skip: &[&str],
+    fallback: &'static str,
+    what: &str,
+    hint: impl Into<String>,
+) -> ToolError {
+    classify_except(output, skip).unwrap_or_else(|| {
         let mut errors: Vec<&str> = Vec::new();
         for l in output.lines().map(str::trim) {
             if l.contains("error:") && !errors.contains(&l) && errors.len() < 20 {
@@ -188,8 +228,12 @@ mod tests {
                 code::PROFILE_MISSING,
             ),
             (
-                include_str!("fixtures/xcodebuild_device_locked.txt"),
+                include_str!("fixtures/xcodebuild_unlock_to_continue.txt"),
                 code::DEVICE_LOCKED,
+            ),
+            (
+                include_str!("fixtures/xcodebuild_ui_automation_timeout.txt"),
+                code::UI_AUTOMATION_DISABLED,
             ),
             (
                 include_str!("fixtures/goios_tunnel_ls_no_agent.txt"),
@@ -229,6 +273,30 @@ mod tests {
         ];
         for (text, want) in cases {
             assert_eq!(code_of(text), Some(want), "{text}");
+        }
+    }
+
+    /// Captured with the phone unlocked while iOS waited for the "Enable UI
+    /// Automation" confirmation: not a lock, and no rule but this one fits.
+    #[test]
+    fn ui_automation_timeout_is_not_a_lock() {
+        let text = include_str!("fixtures/xcodebuild_ui_automation_timeout.txt");
+        let e = classify(text).unwrap();
+        assert_eq!(e.code, code::UI_AUTOMATION_DISABLED);
+        assert!(
+            e.message
+                .contains("Timed out while enabling automation mode")
+        );
+        assert!(e.hint.unwrap().contains("Enable UI Automation"));
+        assert!(classify_except(text, &[code::UI_AUTOMATION_DISABLED]).is_none());
+        // The preflight line is only a lock candidate and can be skipped.
+        let preflight = include_str!("fixtures/xcodebuild_unlock_to_continue.txt");
+        assert!(classify_except(preflight, &[code::DEVICE_LOCKED]).is_none());
+        for l in [
+            "Enable UI Automation: Touch ID to continue with XCTest",
+            "UI Automation is disabled on this device",
+        ] {
+            assert_eq!(code_of(l), Some(code::UI_AUTOMATION_DISABLED), "{l}");
         }
     }
 

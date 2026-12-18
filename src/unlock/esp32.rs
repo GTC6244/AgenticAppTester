@@ -110,10 +110,11 @@ impl Esp32PinUnlocker {
         Ok(())
     }
 
-    /// Unlocks a phone that XCTest has just reported as locked, before WDA
-    /// runs (so there is no `/wda/locked` to ask). The report means the lock
-    /// screen has focus, so the passcode cannot land in an app's text field.
-    /// The caller verifies by launching WDA again.
+    /// Unlocks a phone before WDA runs (so there is no `/wda/locked` to
+    /// ask). XCTest's "Unlock ... to Continue" alone does not prove the lock
+    /// screen has focus (iOS prints it for the "Enable UI Automation" sheet
+    /// too), so the caller must first confirm the phone is locked with
+    /// `devicectl` (`IosTransport::unlock_for_launch`), and check again after.
     pub async fn unlock_reported_locked(&self, pin: &Pin) -> Result<()> {
         self.type_passcode(pin, true).await
     }

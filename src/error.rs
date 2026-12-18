@@ -70,8 +70,13 @@ pub mod code {
     pub const DEVELOPER_CERT_NOT_TRUSTED: &str = "developer_cert_not_trusted";
     /// iOS 17+ needs a RemoteXPC tunnel (go-ios agent) that is not running.
     pub const TUNNEL_MISSING: &str = "tunnel_missing";
-    /// The device was locked while XCTest tried to launch WDA.
+    /// The device was locked while XCTest tried to launch WDA (confirmed
+    /// with `devicectl` where available).
     pub const DEVICE_LOCKED: &str = "device_locked";
+    /// iOS 17+ has not been allowed to run UI automation: "Enable UI
+    /// Automation" (Settings, Developer) is off, or its Touch ID / passcode
+    /// confirmation is waiting on the phone. Never treated as locked.
+    pub const UI_AUTOMATION_DISABLED: &str = "ui_automation_disabled";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]

@@ -83,7 +83,20 @@ pub trait WdaProvisioner: Send + Sync {
         }
     }
 
-    /// One `prepare` + launch + wait for `/status`.
+    /// Whether the phone is locked (passcode required), from `xcrun devicectl
+    /// device info lockState`. `None` when unknown (not macOS, a simulator,
+    /// devicectl missing or failing). Callers must treat `None` as "maybe
+    /// unlocked": never type a passcode on it.
+    async fn lock_state(&self, target: &Target) -> Option<bool> {
+        if target.simulator {
+            return None;
+        }
+        devicectl_lock_state(self.runner(), &target.udid).await
+    }
+
+    /// One `prepare` + launch + wait for `/status`. On every failure after
+    /// the launch the child is killed and `stop_command` runs, so a simulator
+    /// WDA does not outlive a failed launch.
     async fn launch(
         &self,
         target: &Target,
@@ -93,17 +106,69 @@ pub trait WdaProvisioner: Send + Sync {
     ) -> Result<Box<dyn Background>> {
         let cmd = self.prepare(target).await?;
         let mut child = self.runner().spawn(&cmd).await?;
+        match self
+            .wait_ready(target, &cmd, child.as_mut(), client, timeout, poll)
+            .await
+        {
+            Ok(()) => Ok(child),
+            Err(e) => {
+                child.kill();
+                if let Some(stop) = self.stop_command(target)
+                    && let Err(se) = self.runner().run(&stop).await
+                {
+                    tracing::warn!(error = %se, "stopping WebDriverAgent after a failed launch failed");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Polls `/status` until it answers, the child exits, a known failure
+    /// shows up in its output, or `timeout` passes.
+    async fn wait_ready(
+        &self,
+        target: &Target,
+        cmd: &Cmd,
+        child: &mut dyn Background,
+        client: &HelperClient,
+        timeout: Duration,
+        poll: Duration,
+    ) -> Result<()> {
         let deadline = Instant::now() + timeout;
         let mut exited = None;
+        // Codes not to fail fast on: "Unlock ... to Continue" also shows
+        // while iOS waits for the "Enable UI Automation" confirmation on an
+        // unlocked phone, so a lock report counts only once devicectl
+        // confirms it.
+        let mut skip: Vec<&'static str> = Vec::new();
         loop {
             if client.is_ready().await {
-                return Ok(child);
+                return Ok(());
             }
             // Known failures (device locked, untrusted certificate...) fail
             // fast: xcodebuild may wait forever for a locked device.
-            if let Some(e) = classify::classify(&child.output()) {
-                child.kill();
-                return Err(e);
+            if let Some(mut e) = classify::classify_except(&child.output(), &skip) {
+                if e.code != code::DEVICE_LOCKED {
+                    return Err(e);
+                }
+                match self.lock_state(target).await {
+                    Some(false) => {
+                        tracing::info!(
+                            udid = %target.udid,
+                            "XCTest reported the phone locked, but devicectl says it is unlocked; waiting \
+                             (iOS may be asking to Enable UI Automation)"
+                        );
+                        skip.push(code::DEVICE_LOCKED);
+                    }
+                    Some(true) => return Err(e),
+                    None => {
+                        e.message.push_str(
+                            "\n(the lock state could not be confirmed with devicectl; if the phone is unlocked, \
+                             check Settings > Developer > Enable UI Automation)",
+                        );
+                        return Err(e);
+                    }
+                }
             }
             if let Some(status) = child.exit_status() {
                 exited = Some(status);
@@ -115,7 +180,6 @@ pub trait WdaProvisioner: Send + Sync {
             tokio::time::sleep(poll).await;
         }
         let output = child.output();
-        child.kill();
         let what = match exited {
             Some(s) => format!(
                 "WebDriverAgent launcher `{}` exited with {s} before /status answered",
@@ -123,14 +187,69 @@ pub trait WdaProvisioner: Send + Sync {
             ),
             None => format!("WebDriverAgent did not answer /status within {timeout:?}"),
         };
-        Err(classify::failure(
+        let mut hint = String::from(
+            "See the output above. Check the device trusts the developer certificate, UI automation is enabled \
+             (Settings > Developer > Enable UI Automation), and the forwarder works.",
+        );
+        if !skip.is_empty() {
+            hint.push_str(
+                " XCTest said the phone was locked while devicectl reported it unlocked: iOS is most likely \
+                 waiting for the \"Enable UI Automation\" confirmation on the phone.",
+            );
+        }
+        Err(classify::failure_except(
             &output,
+            &skip,
             code::HELPER_START_FAILED,
             &what,
-            "See the output above. Check the device is unlocked and trusts the developer certificate, and that the \
-             forwarder works.",
+            hint,
         ))
     }
+}
+
+/// `xcrun devicectl device info lockState`: `Some(true)` if a passcode is
+/// required (locked), `Some(false)` if unlocked, `None` if unknown.
+pub async fn devicectl_lock_state(runner: &dyn CommandRunner, udid: &str) -> Option<bool> {
+    // Tests run it against a fake runner on every OS.
+    if !cfg!(target_os = "macos") && !cfg!(test) {
+        return None;
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let json =
+        std::env::temp_dir().join(format!("aat-lockstate-{}-{nonce}.json", std::process::id()));
+    let cmd = Cmd::new(
+        "xcrun",
+        [
+            "devicectl".to_string(),
+            "device".into(),
+            "info".into(),
+            "lockState".into(),
+            "--device".into(),
+            udid.to_string(),
+            "--quiet".into(),
+            "--json-output".into(),
+            path_str(&json),
+        ],
+    )
+    .timeout(Duration::from_secs(30));
+    let ran = runner.run(&cmd).await;
+    let text = std::fs::read_to_string(&json).ok();
+    let _ = std::fs::remove_file(&json);
+    if !ran.is_ok_and(|o| o.success()) {
+        return None;
+    }
+    parse_lock_state(&text?)
+}
+
+/// `result.passcodeRequired` from devicectl's JSON output.
+fn parse_lock_state(json: &str) -> Option<bool> {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()?
+        .pointer("/result/passcodeRequired")?
+        .as_bool()
 }
 
 /// The configured provisioner, if provisioning is enabled.
@@ -310,7 +429,7 @@ pub(crate) mod tests {
     async fn device_locked_fails_fast_with_its_own_code() {
         let runner = FakeRunner::default().with_spawn(|_| {
             (
-                include_str!("fixtures/xcodebuild_device_locked.txt").into(),
+                include_str!("fixtures/xcodebuild_unlock_to_continue.txt").into(),
                 None,
             )
         });
@@ -324,6 +443,121 @@ pub(crate) mod tests {
         assert_eq!((e.is_transport(), e.code), (true, code::DEVICE_LOCKED));
         assert!(e.message.contains("Unlock"), "{}", e.message);
         assert_eq!(runner.killed.lock().unwrap().len(), 1);
+    }
+
+    /// Like `Echo`, with a fixed devicectl lock state.
+    struct LockEcho(FakeRunner, Option<bool>);
+
+    #[async_trait]
+    impl WdaProvisioner for LockEcho {
+        fn name(&self) -> &'static str {
+            "lock-echo"
+        }
+        fn runner(&self) -> &dyn CommandRunner {
+            &self.0
+        }
+        async fn prepare(&self, _: &Target) -> Result<Cmd> {
+            Ok(Cmd::new("wda", ["run"]))
+        }
+        async fn lock_state(&self, _: &Target) -> Option<bool> {
+            self.1
+        }
+    }
+
+    fn preflight_runner() -> FakeRunner {
+        FakeRunner::default().with_spawn(|_| {
+            (
+                include_str!("fixtures/xcodebuild_unlock_to_continue.txt").into(),
+                None,
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn unlock_to_continue_on_an_unlocked_phone_is_not_device_locked() {
+        // devicectl says unlocked: keep waiting, never report device_locked.
+        let client = HelperClient::for_port(free_port());
+        let e = LockEcho(preflight_runner(), Some(false))
+            .ensure_running(&target(), &client, Duration::from_millis(80), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, code::HELPER_START_FAILED, "{}", e.message);
+        assert!(
+            e.message.contains("did not answer /status"),
+            "{}",
+            e.message
+        );
+        assert!(e.hint.unwrap().contains("Enable UI Automation"));
+
+        // Confirmed locked: device_locked, fast.
+        let e = LockEcho(preflight_runner(), Some(true))
+            .ensure_running(&target(), &client, Duration::from_secs(30), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, code::DEVICE_LOCKED);
+
+        // The real automation-mode timeout gets its own code, never device_locked.
+        let runner = FakeRunner::default().with_spawn(|_| {
+            (
+                include_str!("fixtures/xcodebuild_ui_automation_timeout.txt").into(),
+                Some(65),
+            )
+        });
+        let e = LockEcho(runner, Some(false))
+            .ensure_running(&target(), &client, Duration::from_secs(30), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.code, code::UI_AUTOMATION_DISABLED);
+    }
+
+    #[tokio::test]
+    async fn a_failed_simulator_launch_stops_the_simulator_app() {
+        let runner = FakeRunner::default().with_spawn(|_| ("boom".into(), Some(1)));
+        let client = HelperClient::for_port(free_port());
+        let sim = Target {
+            udid: "SIM-1".into(),
+            simulator: true,
+            port: 8130,
+        };
+        Echo(runner.clone())
+            .ensure_running(&sim, &client, Duration::from_secs(30), POLL)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(runner.killed.lock().unwrap().len(), 1);
+        assert_eq!(
+            runner.lines(),
+            ["xcrun simctl terminate SIM-1 com.facebook.WebDriverAgentRunner.xctrunner"]
+        );
+    }
+
+    #[tokio::test]
+    async fn devicectl_lock_state_is_read_from_its_json_output() {
+        let reply = |required: &'static str| {
+            FakeRunner::new(move |c| {
+                let out = c.args.last().unwrap();
+                std::fs::write(
+                    out,
+                    format!(r#"{{"info":{{"outcome":"success"}},"result":{{"passcodeRequired":{required},"unlockedSinceBoot":true}}}}"#),
+                )
+                .unwrap();
+                Ok(Output::ok(""))
+            })
+        };
+        assert_eq!(devicectl_lock_state(&reply("true"), "U").await, Some(true));
+        assert_eq!(
+            devicectl_lock_state(&reply("false"), "U").await,
+            Some(false)
+        );
+        let r = reply("false");
+        devicectl_lock_state(&r, "U").await;
+        assert!(r.lines()[0].starts_with("xcrun devicectl device info lockState --device U"));
+        let failing = FakeRunner::new(|_| Ok(Output::fail(1, "no device")));
+        assert_eq!(devicectl_lock_state(&failing, "U").await, None);
+        assert_eq!(parse_lock_state("{}"), None);
     }
 
     #[tokio::test]
