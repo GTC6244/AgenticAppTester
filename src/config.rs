@@ -26,15 +26,51 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct AndroidConfig {
     pub adb: String,
-    /// Port the UiAutomator2 server listens on, on the device.
+    /// Port the UiA2 helper listens on, on the device.
     pub helper_device_port: u16,
     /// Inclusive host port range for forwards.
     pub port_range: [u16; 2],
-    /// Optional APKs, installed automatically when the helper is missing.
+    /// Offline mode: local UiA2 helper APKs (server and test). When both are
+    /// set they are installed instead of downloading the pinned release.
     pub server_apk: Option<PathBuf>,
     pub test_apk: Option<PathBuf>,
+    /// Install (and download) the UiA2 helper when it is missing or not the
+    /// pinned version. `false`: never install; a missing helper is an error.
+    pub helper_auto_install: bool,
+    /// Overrides the pinned UiA2 helper version (e.g. `"10.6.6"`). Needs
+    /// `helper_server_sha256` and `helper_test_sha256` for that release.
+    pub helper_version: Option<String>,
+    pub helper_server_sha256: Option<String>,
+    pub helper_test_sha256: Option<String>,
+    /// Download cache; files go to `<dir>/<version>/`. Default:
+    /// `$XDG_CACHE_HOME/agentic-app-tester/uia2`, else
+    /// `~/.cache/agentic-app-tester/uia2`.
+    pub helper_cache_dir: Option<PathBuf>,
+    /// Base URL of the UiA2 helper releases; assets are fetched from
+    /// `<url>/v<version>/<asset>`. Point it at a mirror if GitHub is blocked.
+    pub helper_release_url: String,
     pub startup_timeout_secs: u64,
     pub unlock_step_delay_ms: u64,
+    /// While the UiA2 helper is being installed, tap the positive button of
+    /// the OEM install confirmation dialog (MIUI/HyperOS, ColorOS, vivo,
+    /// package installer), but only when the dialog names the helper package
+    /// being installed. `false`: never touch the screen during installs.
+    pub auto_accept_install_prompts: bool,
+    /// Positive button texts to tap (case-insensitive; a countdown like
+    /// `(5)` is ignored). Default: `install_prompt::DEFAULT_BUTTONS`.
+    pub install_prompt_buttons: Option<Vec<String>>,
+}
+
+impl AndroidConfig {
+    pub fn install_prompt_buttons(&self) -> Vec<String> {
+        match &self.install_prompt_buttons {
+            Some(b) => b.clone(),
+            None => crate::transport::install_prompt::DEFAULT_BUTTONS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
 }
 
 impl Default for AndroidConfig {
@@ -45,8 +81,16 @@ impl Default for AndroidConfig {
             port_range: [8200, 8299],
             server_apk: None,
             test_apk: None,
+            helper_auto_install: true,
+            helper_version: None,
+            helper_server_sha256: None,
+            helper_test_sha256: None,
+            helper_cache_dir: None,
+            helper_release_url: crate::transport::provision::DEFAULT_RELEASE_URL.into(),
             startup_timeout_secs: 30,
             unlock_step_delay_ms: 300,
+            auto_accept_install_prompts: true,
+            install_prompt_buttons: None,
         }
     }
 }
@@ -449,6 +493,8 @@ mod tests {
             [android]
             adb = "/opt/adb"
             port_range = [9000, 9001]
+            auto_accept_install_prompts = false
+            install_prompt_buttons = ["Installer"]
             [ios]
             bt_kbd = "/usr/local/bin/bt-kbd"
             forward_command = []
@@ -472,6 +518,15 @@ mod tests {
         assert_eq!(cfg.android.adb, "/opt/adb");
         assert_eq!(cfg.android.helper_device_port, 6790);
         assert_eq!(cfg.android.port_range, [9000, 9001]);
+        assert!(!cfg.android.auto_accept_install_prompts);
+        assert_eq!(cfg.android.install_prompt_buttons(), ["Installer"]);
+        assert!(Config::default().android.auto_accept_install_prompts);
+        assert!(
+            Config::default()
+                .android
+                .install_prompt_buttons()
+                .contains(&"Install".to_string())
+        );
         assert!(cfg.ios.forward_command.is_empty());
         assert_eq!(cfg.ios.wake, IosWake::WdaUnlock);
         assert_eq!(cfg.lease.dir(), PathBuf::from("/tmp/aat-state"));

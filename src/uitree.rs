@@ -1,4 +1,4 @@
-//! Turns raw UiAutomator2 / WDA XML page source into a compact, annotated
+//! Turns raw UiA2 helper / WDA XML page source into a compact, annotated
 //! outline for the agent, and supports local filtering of that outline.
 //!
 //! Nodes are kept when they carry semantics (text, content-desc/label,
@@ -158,7 +158,7 @@ fn to_node(tag: &str, a: &Attrs, depth: usize) -> Option<Node> {
     }
     let mut flags = Vec::new();
     let node = if let Some(bounds) = a.get("bounds") {
-        // Android (UiAutomator2)
+        // Android (UiA2 helper)
         for (attr, flag) in [
             ("clickable", "clickable"),
             ("long-clickable", "long_clickable"),
@@ -304,7 +304,7 @@ pub fn looks_empty(nodes: &[Node]) -> bool {
 mod tests {
     use super::*;
 
-    /// Trimmed UiAutomator2 source of a Flutter app (Semantics identifiers
+    /// Trimmed UiA2 helper source of a Flutter app (Semantics identifiers
     /// become resource-id, labels land in content-desc of android.view.View).
     const FLUTTER_ANDROID: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 <hierarchy index="0" class="hierarchy" rotation="0" width="1080" height="2400">

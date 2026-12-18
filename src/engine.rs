@@ -22,6 +22,7 @@ use crate::lease::{DeviceLease, Leases};
 use crate::runner::{Cmd, CommandRunner};
 use crate::transport::adb::Adb;
 use crate::transport::ports::{PortAllocator, PortProbe, os_probe};
+use crate::transport::provision;
 use crate::transport::{AndroidTransport, HelperProcesses, IosTransport};
 use crate::uitree;
 use crate::unlock::adb::AdbPinUnlocker;
@@ -201,9 +202,14 @@ impl Engine {
                 let mut out = Vec::new();
                 for d in d {
                     let lease = self.lease_status(&d.serial).await;
-                    out.push(
-                        json!({"id": d.serial, "state": d.state, "model": d.model, "lease": lease}),
-                    );
+                    let mut v =
+                        json!({"id": d.serial, "state": d.state, "model": d.model, "lease": lease});
+                    // Installed vs pinned UiA2 helper (only reachable devices).
+                    if d.state == "device" {
+                        v["helper"] =
+                            provision::status(&self.adb, &self.cfg.android, &d.serial).await;
+                    }
+                    out.push(v);
                 }
                 json!(out)
             }
@@ -982,6 +988,13 @@ impl Engine {
             adb: self.adb.clone(),
             cfg: self.cfg.android.clone(),
             poll: self.poll,
+            pins: self
+                .cfg
+                .devices
+                .iter()
+                .filter_map(|(id, d)| Some((id.clone(), d.pin.clone()?)))
+                .collect(),
+            unlock_step_delay: self.unlock_delay(self.cfg.android.unlock_step_delay_ms),
         }
     }
 
@@ -1471,11 +1484,19 @@ mod tests {
         // These tests cover the unprovisioned WDA paths (see crate::wda).
         cfg.ios.wda.provisioner = crate::config::WdaBackend::None;
         cfg.ios.wda.cache_dir = Some(crate::lease::tests::temp_dir());
+        // Never download the UiA2 helper or touch the user's cache.
+        cfg.android.helper_cache_dir = Some(crate::lease::tests::temp_dir());
+        cfg.android.helper_release_url = "http://127.0.0.1:9/unused".into();
         cfg
     }
 
+    /// `runner` on a device with the pinned UiA2 helper installed.
+    fn pinned(runner: &FakeRunner) -> FakeRunner {
+        runner.with_uia2_helper(&crate::transport::provision::HelperPin::builtin().version)
+    }
+
     fn engine(runner: FakeRunner) -> Engine {
-        let mut e = Engine::with_probe(test_cfg(), Arc::new(runner), Arc::new(|_| true));
+        let mut e = Engine::with_probe(test_cfg(), Arc::new(pinned(&runner)), Arc::new(|_| true));
         e.poll = Duration::from_millis(5);
         e.forward_grace = Duration::from_millis(5);
         e.tree_retry_delay = Duration::ZERO;
@@ -1599,7 +1620,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| true));
         e.unlock_delay_override = Some(Duration::ZERO);
         let v = e.unlock_device(Some("emu-1"), None).await.unwrap();
         assert_eq!(v["outcome"]["mechanism"], "adb");
@@ -1726,7 +1747,7 @@ mod tests {
         cfg.ios.wda_device_port = server.address().port();
         let runner = FakeRunner::default();
         // The probe reports every port busy, as WDA's own port is.
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| false));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| false));
         e.poll = Duration::from_millis(5);
         e.forward_grace = Duration::from_millis(50);
         let v = e
@@ -1830,7 +1851,7 @@ mod tests {
     fn flutter_engine(runner: &FakeRunner, vm_port: u16) -> Engine {
         let mut cfg = test_cfg();
         cfg.flutter.port_range = [vm_port, vm_port];
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(runner)), Arc::new(|_| true));
         e.poll = Duration::from_millis(5);
         e.tree_retry_delay = Duration::ZERO;
         e
@@ -1982,7 +2003,7 @@ mod tests {
         let mut cfg = test_cfg();
         cfg.flutter.port_range = [vm.port, vm.port];
         cfg.flutter.discovery_timeout_ms = 4000;
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| true));
         e.poll = Duration::from_millis(5);
         let v = e
             .start_session(
@@ -2160,7 +2181,7 @@ mod tests {
         });
         let mut cfg = test_cfg();
         cfg.flutter.port_range = [vm_port, vm_port];
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| true));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| true));
         e.poll = Duration::from_millis(5);
         e.forward_grace = Duration::from_millis(20);
         let v = e
@@ -2232,7 +2253,7 @@ mod tests {
         let mut cfg = test_cfg();
         cfg.ios.forward_command = Vec::new();
         cfg.ios.wda_device_port = server.address().port();
-        let mut e = Engine::with_probe(cfg, Arc::new(runner.clone()), Arc::new(|_| false));
+        let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| false));
         e.poll = Duration::from_millis(5);
         e.forward_grace = Duration::from_millis(20);
         (e, runner)
@@ -2424,7 +2445,7 @@ mod tests {
         // (flock locks are per open file).
         let mk = || {
             let mut e =
-                Engine::with_probe(cfg.clone(), Arc::new(runner.clone()), Arc::new(|_| true));
+                Engine::with_probe(cfg.clone(), Arc::new(pinned(&runner)), Arc::new(|_| true));
             e.poll = Duration::from_millis(5);
             e
         };
@@ -2473,6 +2494,13 @@ mod tests {
         assert_eq!(l["android"][0]["lease"]["state"], "leased_by_other");
         assert_eq!(l["android"][0]["lease"]["session_id"], "S");
         assert_eq!(l["android"][1]["lease"]["state"], "leased_by_me");
+        // Installed vs pinned UiA2 helper, per Android device.
+        let pinned_version = crate::transport::provision::HelperPin::builtin().version;
+        let h = &l["android"][1]["helper"];
+        assert_eq!(h["installed"], pinned_version.as_str(), "{h}");
+        assert_eq!(h["pinned"], pinned_version.as_str(), "{h}");
+        assert_eq!(h["test_installed"], true, "{h}");
+        assert_eq!(h["up_to_date"], true, "{h}");
 
         a.end_session(Some("emu-1"), false).await.unwrap();
         let l = b.list_devices().await.unwrap();

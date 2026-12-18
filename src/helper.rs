@@ -1,4 +1,4 @@
-//! HTTP client for the W3C / JSONWP API shared by UiAutomator2 server and
+//! HTTP client for the W3C / JSONWP API shared by the UiA2 helper and
 //! WebDriverAgent. Returns the response's `value` and classifies failures.
 
 use std::time::Duration;

@@ -295,7 +295,7 @@ impl McpClient {
 
     /// Calls `tool` until `accept` returns `Some` for its result, or panics
     /// after `timeout`. Tool errors count as "not yet" while the UI settles
-    /// (UiAutomator2 can time out waiting for an idle window, for example);
+    /// (the UiA2 helper can time out waiting for an idle window, for example);
     /// the last result is in the panic message.
     pub fn poll<T>(
         &mut self,

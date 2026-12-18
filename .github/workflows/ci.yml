@@ -58,7 +58,7 @@ jobs:
           shared-key: e2e
       - name: Build the server and the E2E tests
         run: cargo test --locked --features e2e --test e2e --no-run
-      - name: Fetch pinned UiAutomator2 server and ApiDemos APKs
+      - name: Fetch the pinned ApiDemos APK (the UiA2 helper is auto-installed by start_session)
         run: ci/fetch-pinned.sh android "$AAT_E2E_DEPS"
       - name: Enable KVM
         run: |
