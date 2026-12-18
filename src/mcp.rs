@@ -108,7 +108,8 @@ pub struct UiTreeArgs {
 pub struct WaitIdleArgs {
     pub device: Option<String>,
     /// Quiet period that counts as idle (default flutter.idle_quiet_ms, 500). Native
-    /// fallback: at least flutter.native_idle_min_quiet_ms (1000).
+    /// fallback without quiet_ms: at least flutter.native_idle_min_quiet_ms (1000); an
+    /// explicit quiet_ms is used as given.
     pub quiet_ms: Option<u64>,
     /// Give up after this long and report idle=false (default 10000).
     pub timeout_ms: Option<u64>,
@@ -477,8 +478,8 @@ impl AppTesterServer {
     #[tool(
         description = "Wait until the UI settles. With a Flutter VM service: no Flutter.Frame event for quiet_ms \
                        (plus ext.flutter.driver waitUntilNoTransientCallbacks when Tier 2 is enabled). \
-                       Otherwise: the native page source unchanged across several samples (default 3) spanning at \
-                       least max(quiet_ms, 1000 ms); a (nearly) empty launch / splash tree must hold still 3x as \
+                       Otherwise: the native page source unchanged across several samples (default 3) spanning \
+                       quiet_ms (default: at least 1000 ms); a (nearly) empty launch / splash tree must hold still 3x as \
                        long. Returns idle=false on timeout."
     )]
     async fn wait_for_idle(&self, Parameters(a): Parameters<WaitIdleArgs>) -> ToolResult {

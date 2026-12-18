@@ -1629,7 +1629,8 @@ impl Engine {
     /// Waits until the UI settles: no `Flutter.Frame` for `quiet` when the
     /// VM service is connected, else the native page source unchanged across
     /// `flutter.native_idle_samples` samples spanning at least
-    /// `max(quiet, flutter.native_idle_min_quiet_ms)` (see [`Settle`]).
+    /// `quiet` when given, else `max(flutter.idle_quiet_ms,
+    /// flutter.native_idle_min_quiet_ms)` (see [`Settle`]).
     pub async fn wait_for_idle(
         &self,
         device: Option<&str>,
@@ -1637,14 +1638,19 @@ impl Engine {
         timeout: Option<u64>,
     ) -> Result<Value> {
         let s = self.session(device)?;
+        let explicit_quiet = quiet.map(Duration::from_millis);
         let quiet = Duration::from_millis(quiet.unwrap_or(self.cfg.flutter.idle_quiet_ms));
         let timeout = Duration::from_millis(timeout.unwrap_or(self.cfg.flutter.idle_timeout_ms));
         if let Some(v) = s.flutter.wait_for_idle(quiet, timeout).await? {
             return Ok(v);
         }
-        let window = quiet.max(Duration::from_millis(
-            self.cfg.flutter.native_idle_min_quiet_ms,
-        ));
+        // An explicit quiet_ms is honoured as given (the agent chose its
+        // latency); the minimum only raises the configured default.
+        let window = explicit_quiet.unwrap_or_else(|| {
+            quiet.max(Duration::from_millis(
+                self.cfg.flutter.native_idle_min_quiet_ms,
+            ))
+        });
         let mut settle = Settle::new(self.cfg.flutter.native_idle_samples, window);
         let start = std::time::Instant::now();
         let mut samples = 0u64;
@@ -3035,6 +3041,20 @@ mod tests {
         assert!(hint.contains("match: prefix"), "{hint}");
     }
 
+    #[tokio::test]
+    async fn native_wait_for_idle_honours_an_explicit_quiet_ms() {
+        let (mut e, _server) = tabs_session().await;
+        e.cfg.flutter.native_idle_min_quiet_ms = 60_000;
+        let start = std::time::Instant::now();
+        let w = e.wait_for_idle(None, Some(60), Some(5_000)).await.unwrap();
+        assert_eq!(w["idle"], true, "{w}");
+        assert!(w["samples"].as_u64().unwrap() >= 3, "{w}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{w}");
+        // Without quiet_ms the configured minimum applies (here: times out).
+        let w = e.wait_for_idle(None, None, Some(300)).await.unwrap();
+        assert_eq!(w["idle"], false, "{w}");
+    }
+
     /// Scripted unlocker: `locked` is the state `is_locked` reports; each
     /// `unlock` call is counted and returns `outcome`.
     struct FakeUnlocker {
@@ -3402,13 +3422,15 @@ mod tests {
             .await;
         let mut cfg = test_cfg();
         cfg.flutter.native_idle_min_quiet_ms = 200;
+        // The default quiet window (no quiet_ms) is raised to the minimum.
+        cfg.flutter.idle_quiet_ms = 10;
         let runner = android_runner();
         let mut e = Engine::with_probe(cfg, Arc::new(pinned(&runner)), Arc::new(|_| true));
         e.poll = Duration::from_millis(5);
         e.start_session(None, None, None, None, Some(server.address().port()), true)
             .await
             .unwrap();
-        let w = e.wait_for_idle(None, Some(10), Some(5000)).await.unwrap();
+        let w = e.wait_for_idle(None, None, Some(5000)).await.unwrap();
         assert_eq!(w["idle"], true, "{w}");
         assert_eq!(w["source"], "native_tree_settle");
         // 3 launch/splash samples, then 3 identical home samples over >= 200 ms.
@@ -3420,7 +3442,7 @@ mod tests {
         assert!(w["flutter"].is_string(), "{w}");
 
         // A timeout shorter than the quiet window reports idle=false.
-        let w = e.wait_for_idle(None, Some(10), Some(100)).await.unwrap();
+        let w = e.wait_for_idle(None, None, Some(100)).await.unwrap();
         assert_eq!(w["idle"], false, "{w}");
         assert!(w["waited_ms"].as_u64().unwrap() >= 100, "{w}");
     }
