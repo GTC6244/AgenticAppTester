@@ -372,6 +372,10 @@ reconnects. A widget that is not found is an `app` error (`stale_element`, `no_s
 Limits: rects assume the Flutter view fills the screen from (0,0) (the default `FlutterActivity` /
 `FlutterViewController`; add-to-app views at an offset are not corrected for). Widgets in the cache extent of a
 list are in the tree with rects outside the screen; scroll before tapping them.
+Rects rely on a few private Flutter fields (`WidgetInspectorService._instance` / `_idToReferenceData`,
+`RenderBox._size`, `Matrix4._m4storage`). If a Flutter release renames them, the tree and finders keep working
+without rects: `capabilities.rects` turns `false`, `capabilities.rects_note` says why, and the tree output ends
+with a `(no rects: …)` note. Tap those widgets through native locators instead.
 
 ### Release builds: native semantics
 

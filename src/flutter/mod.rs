@@ -94,6 +94,18 @@ struct Conn {
     endpoint: String,
     /// Fixed VM id of `WidgetInspectorService._instance` (rect lookups).
     inspector_field: Mutex<Option<String>>,
+    /// Why rects could not be resolved on the last read (the lookup relies
+    /// on private Flutter fields that a Flutter upgrade may rename).
+    rects_note: Mutex<Option<String>>,
+}
+
+impl Conn {
+    fn rects_note(&self) -> Option<String> {
+        self.rects_note
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
 }
 
 struct Inner {
@@ -129,7 +141,11 @@ impl Widget {
                 code::NO_SUCH_ELEMENT,
                 format!("{} has no on-screen rect", self.node.widget_type),
             )
-            .with_hint("The widget is not laid out (off-screen or not a box). Scroll it into view and find it again.")
+            .with_hint(
+                "The widget is not laid out (off-screen or not a box), or rects are unavailable \
+                 (see flutter.capabilities.rects_note from get_active_app). Scroll it into view and \
+                 find it again, or use a native locator.",
+            )
         })?;
         Ok((x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0))
     }
@@ -306,6 +322,7 @@ impl FlutterContext {
                     scale,
                     endpoint,
                     inspector_field: Mutex::new(None),
+                    rects_note: Mutex::new(None),
                 });
                 Ok(std::mem::replace(&mut inner.forward, forward))
             }
@@ -334,7 +351,11 @@ impl FlutterContext {
             "frame_events": c.is_some(),
             "wait_for_idle": if c.is_some() { "flutter_frames" } else { "native_tree_settle" },
             "actions": "native",
+            "rects": tree && c.is_some_and(|c| c.rects_note().is_none()),
         });
+        if let Some(n) = c.and_then(Conn::rects_note) {
+            caps["rects_note"] = json!(n);
+        }
         match c {
             Some(c) => {
                 caps["driver_extension"] = json!(c.driver);
@@ -391,7 +412,10 @@ impl FlutterContext {
             .take(self.cfg.max_rect_nodes)
             .collect();
         resolve_rects(conn, &mut nodes, &kept).await;
-        let out = tree::render(&nodes);
+        let mut out = tree::render(&nodes);
+        if let Some(n) = conn.rects_note() {
+            out.push_str(&format!("\n(no rects: {n})"));
+        }
         self.store(nodes, HashMap::new());
         Ok(out)
     }
@@ -417,7 +441,11 @@ impl FlutterContext {
                 e
             })
             .collect();
-        Ok(json!({"count": hits.len(), "elements": elements, "source": "flutter"}))
+        let mut out = json!({"count": hits.len(), "elements": elements, "source": "flutter"});
+        if let Some(n) = conn.rects_note() {
+            out["rects_note"] = json!(n);
+        }
+        Ok(out)
     }
 
     fn store(&self, nodes: Vec<WidgetNode>, finders: HashMap<usize, (FlutterBy, String)>) -> u64 {
@@ -857,11 +885,28 @@ impl Conn {
 }
 
 /// Fills `rect` for `which` nodes (best effort: a widget whose render object
-/// is not a box, or that went away, keeps `None`).
+/// is not a box, or that went away, keeps `None`). When the lookup itself
+/// is broken (private Flutter internals changed), the reason is recorded in
+/// `rects_note` for `capabilities` and the tree / find output.
 async fn resolve_rects(c: &Conn, nodes: &mut [WidgetNode], which: &[usize]) {
     if which.is_empty() {
         return;
     }
+    let note = resolve_rects_inner(c, nodes, which).await.err();
+    if let Some(n) = &note {
+        tracing::debug!(reason = %n, "no Flutter widget rects");
+    }
+    *c.rects_note.lock().unwrap_or_else(|p| p.into_inner()) = note;
+}
+
+const RECTS_BROKEN: &str =
+    "this Flutter version's widget inspector internals are not the expected ones";
+
+async fn resolve_rects_inner(
+    c: &Conn,
+    nodes: &mut [WidgetNode],
+    which: &[usize],
+) -> std::result::Result<(), String> {
     let cached = c
         .inspector_field
         .lock()
@@ -874,14 +919,22 @@ async fn resolve_rects(c: &Conn, nodes: &mut [WidgetNode], which: &[usize]) {
                 *c.inspector_field.lock().unwrap_or_else(|p| p.into_inner()) = Some(f.clone());
                 f
             }
-            _ => {
-                tracing::debug!("widget inspector service not found; no rects");
-                return;
+            Ok(None) => {
+                return Err(format!(
+                    "WidgetInspectorService._instance not found ({RECTS_BROKEN}); taps need native locators"
+                ));
             }
+            Err(e) => return Err(format!("widget inspector lookup failed: {}", e.message)),
         },
     };
-    let Ok(Some((svc, keys))) = c.rect_session(&field).await else {
-        return;
+    let (svc, keys) = match c.rect_session(&field).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return Err(format!(
+                "WidgetInspectorService._idToReferenceData not readable ({RECTS_BROKEN}); taps need native locators"
+            ));
+        }
+        Err(e) => return Err(format!("widget inspector lookup failed: {}", e.message)),
     };
     let jobs: Vec<(usize, String)> = which
         .iter()
@@ -890,6 +943,11 @@ async fn resolve_rects(c: &Conn, nodes: &mut [WidgetNode], which: &[usize]) {
             Some((i, k.clone()))
         })
         .collect();
+    if jobs.is_empty() && which.len() >= 3 {
+        return Err(format!(
+            "inspector ids do not map to VM objects ({RECTS_BROKEN}); taps need native locators"
+        ));
+    }
     let results: Vec<(usize, Option<[f64; 4]>)> = futures_util::stream::iter(jobs)
         .map(|(i, k)| {
             let svc = svc.clone();
@@ -898,9 +956,21 @@ async fn resolve_rects(c: &Conn, nodes: &mut [WidgetNode], which: &[usize]) {
         .buffer_unordered(RECT_CONCURRENCY)
         .collect()
         .await;
+    let total = results.len();
+    let mut found = 0;
     for (i, r) in results {
+        found += usize::from(r.is_some());
         nodes[i].rect = r.map(|r| tree::to_device(r, c.scale));
     }
+    // A few misses are normal (slivers, widgets that went away); none at all
+    // over many widgets means the render object fields moved.
+    if total >= 3 && found == 0 {
+        return Err(format!(
+            "no widget rect could be read (RenderBox._size / Matrix4._m4storage: {RECTS_BROKEN}); \
+             taps need native locators"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1285,6 +1355,39 @@ pub(crate) mod tests {
         );
         // The token in the URL never reaches the reported reason.
         assert!(!s.to_string().contains("s3cr3t"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn renamed_flutter_internals_are_reported_not_hidden() {
+        let app = debug_app(&[]);
+        // A Flutter upgrade renamed the inspector's private id map.
+        let vm = MockVm::start(Arc::new(move |m, p| {
+            if m == "getObject" && p["objectId"] == "objects/svc" {
+                return Ok(json!({"fields": [{"decl": {"name": "_idMap"}, "value": null}]}));
+            }
+            app(m, p)
+        }))
+        .await;
+        let f = attached(&vm, cfg(), 1.0).await;
+        assert_eq!(f.status().await["capabilities"]["rects"], true);
+        let t = f.tree().await.unwrap();
+        assert!(t.contains("ElevatedButton key=increment\n"), "{t}");
+        assert!(t.contains("(no rects: "), "{t}");
+        let s = f.status().await;
+        assert_eq!(s["available"], true, "the tree and finders still work");
+        assert_eq!(s["capabilities"]["rects"], false);
+        assert!(
+            s["capabilities"]["rects_note"]
+                .as_str()
+                .unwrap()
+                .contains("_idToReferenceData"),
+            "{s}"
+        );
+        let r = f.find(FlutterBy::Key, "increment", 5).await.unwrap();
+        assert!(r["rects_note"].is_string(), "{r}");
+        let w = f.widget(r["elements"][0]["id"].as_str().unwrap()).unwrap();
+        let e = w.center().unwrap_err();
+        assert!(e.hint.unwrap_or_default().contains("rects_note"));
     }
 
     #[tokio::test]
