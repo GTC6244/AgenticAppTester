@@ -36,6 +36,37 @@ pub fn parse_keyguard(dumpsys: &str) -> Option<bool> {
     None
 }
 
+/// Device-shell script that types `pin`; it is piped to `adb shell` over
+/// stdin so the PIN is never in the host's process arguments.
+///
+/// Numeric PINs are sent as one `input keyevent KEYCODE_<d>` per digit, so the
+/// PIN is not in any device-side command line either (each `input` process
+/// sees only one digit). Other PINs fall back to `input text <pin>`, whose
+/// device-side argv does contain the PIN. Commands are chained with `&&` so
+/// the first failure becomes the script's (and adb's) exit status.
+///
+/// The PIN is single-quoted for the shell, so the script is safe whatever
+/// printable characters [`Pin`] holds; it does not rely on the caller having
+/// rejected shell metacharacters.
+pub fn pin_entry_script(pin: &Pin) -> String {
+    let body = if pin.is_numeric() {
+        pin.expose()
+            .chars()
+            .map(|d| format!("input keyevent KEYCODE_{d}"))
+            .collect::<Vec<_>>()
+            .join(" && ")
+    } else {
+        format!("input text {}", sh_quote(pin.expose()))
+    };
+    format!("{body}\nexit\n")
+}
+
+/// Quotes `s` as one POSIX shell word: wrapped in `'...'`, with each embedded
+/// `'` written as `'\''`.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
 impl AdbPinUnlocker {
     async fn pause(&self) {
         if !self.step_delay.is_zero() {
@@ -88,7 +119,7 @@ impl PinUnlocker for AdbPinUnlocker {
             .await?;
         self.pause().await;
         self.adb
-            .shell_sensitive(&self.serial, ["input", "text", pin.expose()])
+            .shell_stdin_sensitive(&self.serial, pin_entry_script(pin))
             .await
             .map_err(|mut e| {
                 e.message = redact(&e.message, pin.expose());
@@ -139,6 +170,29 @@ mod tests {
         }
     }
 
+    /// Asserts the PIN is in no host argv and returns the stdin of the single
+    /// command that carried it.
+    fn pin_stdin(r: &FakeRunner, pin: &str) -> String {
+        let runs = r.runs.lock().unwrap();
+        for c in runs.iter() {
+            assert!(
+                !c.args.iter().any(|a| a.contains(pin)),
+                "PIN in argv: {:?}",
+                c.args
+            );
+        }
+        let carriers: Vec<_> = runs
+            .iter()
+            .filter(|c| c.stdin.as_deref().is_some_and(|s| s.contains("input")))
+            .collect();
+        assert_eq!(carriers.len(), 1);
+        let c = carriers[0];
+        assert_eq!(c.args, ["-s", "emu-1", "shell"]);
+        assert!(c.sensitive);
+        assert!(!format!("{c:?}").contains(pin));
+        c.stdin.clone().unwrap()
+    }
+
     #[tokio::test]
     async fn unlock_sends_the_expected_adb_sequence() {
         let r = runner(1);
@@ -154,15 +208,49 @@ mod tests {
                 "adb -s emu-1 shell dumpsys window",
                 "adb -s emu-1 shell input keyevent KEYCODE_WAKEUP",
                 "adb -s emu-1 shell wm dismiss-keyguard",
-                "adb -s emu-1 shell input text 4321",
+                "adb -s emu-1 shell",
                 "adb -s emu-1 shell input keyevent KEYCODE_ENTER",
                 "adb -s emu-1 shell dumpsys window",
             ]
         );
-        // The PIN-carrying command is marked sensitive (redacted in logs).
-        let runs = r.runs.lock().unwrap();
-        assert!(runs[3].sensitive);
-        assert!(!format!("{:?}", runs[3]).contains("4321"));
+        assert!(r.runs.lock().unwrap()[3].stdin.is_some());
+    }
+
+    #[tokio::test]
+    async fn numeric_pin_goes_over_stdin_as_one_keyevent_per_digit() {
+        let r = runner(1);
+        unlocker(&r)
+            .unlock(&Pin::new("4321").unwrap())
+            .await
+            .unwrap();
+        let stdin = pin_stdin(&r, "4321");
+        assert_eq!(
+            stdin,
+            "input keyevent KEYCODE_4 && input keyevent KEYCODE_3 && \
+             input keyevent KEYCODE_2 && input keyevent KEYCODE_1\nexit\n"
+        );
+        // No device-side command line carries the PIN either.
+        assert!(!stdin.contains("4321"));
+        assert!(!stdin.contains("input text"));
+    }
+
+    #[tokio::test]
+    async fn alphanumeric_pin_goes_over_stdin_as_input_text() {
+        let r = runner(1);
+        unlocker(&r)
+            .unlock(&Pin::new("ab12C").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(pin_stdin(&r, "ab12C"), "input text 'ab12C'\nexit\n");
+    }
+
+    #[test]
+    fn pin_entry_script_quotes_shell_metacharacters() {
+        let pin = Pin::new("1;reboot$(id)`x`|&'q").unwrap();
+        assert_eq!(
+            pin_entry_script(&pin),
+            "input text '1;reboot$(id)`x`|&'\\''q'\nexit\n"
+        );
     }
 
     #[tokio::test]
@@ -199,7 +287,7 @@ mod tests {
         let r = FakeRunner::new(|c| {
             Ok(if c.args.iter().any(|a| a == "dumpsys") {
                 Output::ok("isKeyguardShowing=true")
-            } else if c.args.iter().any(|a| a == "text") {
+            } else if c.stdin.is_some() {
                 Output::fail(1, "error typing 5555")
             } else {
                 Output::ok("")

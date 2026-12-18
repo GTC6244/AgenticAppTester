@@ -67,18 +67,15 @@ impl Adb {
         run_ok(self.runner.as_ref(), &cmd).await
     }
 
-    /// Like [`shell`](Self::shell) but the command line is redacted in logs/errors.
-    pub async fn shell_sensitive<I, S>(&self, serial: &str, args: I) -> Result<Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let cmd = self
-            .cmd(
-                Some(serial),
-                std::iter::once("shell".to_string()).chain(args.into_iter().map(Into::into)),
-            )
-            .sensitive();
+    /// Runs `script` in the device shell by piping it to `adb -s <serial> shell`
+    /// over stdin. The script text is therefore in no host command line and
+    /// not in the argv of the device-side `sh`. Arguments of the commands the
+    /// script runs (e.g. `input text <secret>`) still show up in those
+    /// processes' device-side argv while they run. The command is marked
+    /// sensitive (redacted in logs/errors). The script should end with `exit`
+    /// so the shell's exit status (that of the last command) becomes adb's.
+    pub async fn shell_stdin_sensitive(&self, serial: &str, script: String) -> Result<Output> {
+        let cmd = self.cmd(Some(serial), ["shell"]).stdin(script).sensitive();
         run_ok(self.runner.as_ref(), &cmd).await
     }
 
@@ -172,5 +169,37 @@ mod tests {
         assert_eq!(d[0].state, "device");
         assert_eq!(d[0].model.as_deref(), Some("sdk_gphone64"));
         assert_eq!(d[1].state, "unauthorized");
+    }
+
+    #[tokio::test]
+    async fn shell_stdin_sensitive_pipes_the_script_and_redacts() {
+        use crate::runner::fake::FakeRunner;
+
+        let r = FakeRunner::new(|_| Ok(Output::ok("")));
+        let adb = Adb::new(Arc::new(r.clone()), "adb");
+        adb.shell_stdin_sensitive("emu-1", "echo s3cret\nexit\n".into())
+            .await
+            .unwrap();
+        let runs = r.runs.lock().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].program, "adb");
+        assert_eq!(runs[0].args, ["-s", "emu-1", "shell"]);
+        assert_eq!(runs[0].stdin.as_deref(), Some("echo s3cret\nexit\n"));
+        assert!(runs[0].sensitive);
+        assert!(!format!("{:?}", runs[0]).contains("s3cret"));
+    }
+
+    #[tokio::test]
+    async fn shell_stdin_sensitive_failure_hides_command_and_stderr() {
+        use crate::runner::fake::FakeRunner;
+
+        let r = FakeRunner::new(|_| Ok(Output::fail(1, "input: bad s3cret")));
+        let adb = Adb::new(Arc::new(r), "adb");
+        let e = adb
+            .shell_stdin_sensitive("emu-1", "input text s3cret\nexit\n".into())
+            .await
+            .unwrap_err();
+        assert!(!e.message.contains("s3cret"), "{}", e.message);
+        assert!(e.message.contains("exited with 1"), "{}", e.message);
     }
 }
